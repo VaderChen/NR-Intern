@@ -11,13 +11,19 @@ import (
 )
 
 type chatRequest struct {
-	Model           string         `json:"model"`
-	Messages        []chatMessage  `json:"messages"`
-	Tools           []functionTool `json:"tools,omitempty"`
-	ToolChoice      string         `json:"tool_choice,omitempty"`
-	Stream          bool           `json:"stream"`
-	StreamOptions   *streamOptions `json:"stream_options,omitempty"`
-	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
+	MaxTokens           int            `json:"max_tokens,omitempty"`
+	Model               string         `json:"model"`
+	Messages            []chatMessage  `json:"messages"`
+	Tools               []functionTool `json:"tools,omitempty"`
+	ToolChoice          string         `json:"tool_choice,omitempty"`
+	Stream              bool           `json:"stream"`
+	StreamOptions       *streamOptions `json:"stream_options,omitempty"`
+	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
+	// PromptCacheKey 只送給 OpenAI 官方端點的較早模型，見 prompt_cache.go。
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	// ServiceTier 見 fast_mode.go。
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 type streamOptions struct {
@@ -26,13 +32,19 @@ type streamOptions struct {
 
 type chatMessage struct {
 	Continuation     *domain.ModelContinuation `json:"-"`
-	Role             string                    `json:"role"`
-	Content          any                       `json:"content,omitempty"`
-	Refusal          string                    `json:"refusal,omitempty"`
-	ReasoningContent string                    `json:"reasoning_content,omitempty"`
-	Reasoning        string                    `json:"reasoning,omitempty"`
-	ToolCalls        []toolCall                `json:"tool_calls,omitempty"`
-	ToolCallID       string                    `json:"tool_call_id,omitempty"`
+	harnessNote      bool
+	cacheBoundary    bool
+	images           []domain.ImageRef
+	thinkingMode     string // 從這則註記起改用的思考程度。
+	addedTools       []*domain.ToolDefinition
+	paused           []claudeBlock // 上游暫停的回覆，見 claude_search.go。
+	Role             string        `json:"role"`
+	Content          any           `json:"content,omitempty"`
+	Refusal          string        `json:"refusal,omitempty"`
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	Reasoning        string        `json:"reasoning,omitempty"`
+	ToolCalls        []toolCall    `json:"tool_calls,omitempty"`
+	ToolCallID       string        `json:"tool_call_id,omitempty"`
 }
 
 type functionTool struct {
@@ -56,6 +68,8 @@ type toolCall struct {
 type functionCall struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
+	// raw 有值時取代 Arguments，見 callEncoder。
+	raw json.RawMessage
 }
 
 type streamChunk struct {
@@ -63,13 +77,15 @@ type streamChunk struct {
 	Model   string         `json:"model,omitempty"`
 	Choices []streamChoice `json:"choices,omitempty"`
 	Usage   usagePayload   `json:"usage,omitempty"`
-	Error   *apiChunkError `json:"error,omitempty"`
+	// ServiceTier 是上游實際採用的層級，可能與要求的不同。
+	ServiceTier string         `json:"service_tier,omitempty"`
+	Error       *apiChunkError `json:"error,omitempty"`
 }
 
 type apiChunkError struct {
-	Message string `json:"message"`
-	Type    string `json:"type,omitempty"`
-	Code    string `json:"code,omitempty"`
+	Message string          `json:"message"`
+	Type    string          `json:"type,omitempty"`
+	Code    json.RawMessage `json:"code,omitempty"`
 }
 
 type streamChoice struct {
@@ -88,11 +104,12 @@ type streamDelta struct {
 }
 
 type jsonResponse struct {
-	ID      string         `json:"id,omitempty"`
-	Model   string         `json:"model,omitempty"`
-	Choices []jsonChoice   `json:"choices"`
-	Usage   usagePayload   `json:"usage,omitempty"`
-	Error   *apiChunkError `json:"error,omitempty"`
+	ID          string         `json:"id,omitempty"`
+	Model       string         `json:"model,omitempty"`
+	Choices     []jsonChoice   `json:"choices"`
+	Usage       usagePayload   `json:"usage,omitempty"`
+	ServiceTier string         `json:"service_tier,omitempty"`
+	Error       *apiChunkError `json:"error,omitempty"`
 }
 
 type jsonChoice struct {
@@ -104,6 +121,16 @@ type usagePayload struct {
 	PromptTokens     int `json:"prompt_tokens,omitempty"`
 	CompletionTokens int `json:"completion_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens,omitempty"`
+	// 快取命中量有兩種常見寫法：OpenAI 相容服務放在 prompt_tokens_details，
+	// DeepSeek 直接放在最外層。兩者都已包含在 prompt_tokens 內。
+	PromptTokensDetails  cachedTokensPayload `json:"prompt_tokens_details"`
+	PromptCacheHitTokens int                 `json:"prompt_cache_hit_tokens,omitempty"`
+}
+
+type cachedTokensPayload struct {
+	CachedTokens int `json:"cached_tokens,omitempty"`
+	// CacheWriteTokens 由寫入快取需要計費的模型回報，同樣已包含在輸入總量內。
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
 type partialCall struct {
@@ -112,7 +139,7 @@ type partialCall struct {
 	Arguments strings.Builder
 }
 
-func (m *Model) messages(request domain.ModelRequest) []chatMessage {
+func (m *Model) messages(request domain.ModelRequest, calls *callEncoder) []chatMessage {
 	messages := make([]chatMessage, 0, len(request.History)+6)
 	if prompt := strings.TrimSpace(request.SystemPrompt); prompt != "" {
 		messages = append(messages, chatMessage{Role: m.instructionRole, Content: prompt})
@@ -131,12 +158,44 @@ func (m *Model) messages(request domain.ModelRequest) []chatMessage {
 	if prompt := strings.TrimSpace(request.ContextPrompt); prompt != "" {
 		messages = append(messages, chatMessage{Role: "user", Content: prompt})
 	}
+	var toolImages []domain.ImageRef
+	attachToolImages := func() {
+		if len(toolImages) > 0 {
+			messages = append(messages, chatMessage{Role: "user", Content: toolContentText(toolImages), images: toolImages, harnessNote: true})
+			toolImages = nil
+		}
+	}
 	for _, message := range request.History {
-		switch strings.ToLower(strings.TrimSpace(message.Role)) {
+		role := strings.ToLower(strings.TrimSpace(message.Role))
+		if role != "tool" {
+			attachToolImages() // 同一批工具結果必須相連，圖片接在整批之後。
+		}
+		switch role {
 		case "user":
-			messages = append(messages, chatMessage{Role: "user", Content: message.Content})
+			user := chatMessage{Role: "user", Content: message.Content, images: message.Images, harnessNote: message.Metadata["phase"] == domain.MessagePhaseHarnessNote, cacheBoundary: message.CacheBoundary}
+			if user.harnessNote {
+				user.thinkingMode, _ = message.Metadata[domain.MessageThinkingMode].(string)
+				user.addedTools = message.AddedTools()
+			}
+			messages = append(messages, user)
 		case "assistant":
-			messages = append(messages, chatMessage{Role: "assistant", Content: message.Content, ToolCalls: encodeToolCalls(message.ToolCalls), Continuation: message.Continuation})
+			// 空回答只保留於稽核紀錄，不送出無內容的 assistant 項目。
+			if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 && message.Continuation == nil {
+				continue
+			}
+			// 追問與插入回合可能產生相鄰文字回答；合併同角色文字，避免
+			// 相容服務將尾端多則 assistant 視為不合法的續寫請求。
+			// 工具呼叫與 opaque continuation 保持原本邊界。
+			if len(messages) > 0 && len(message.ToolCalls) == 0 && message.Continuation == nil {
+				last := &messages[len(messages)-1]
+				if last.Role == "assistant" && len(last.ToolCalls) == 0 && last.Continuation == nil {
+					if text, ok := last.Content.(string); ok {
+						last.Content = text + "\n\n" + message.Content
+						continue
+					}
+				}
+			}
+			messages = append(messages, chatMessage{Role: "assistant", Content: message.Content, ToolCalls: calls.encode(message.ToolCalls), Continuation: message.Continuation})
 		case "tool":
 			// 空的工具結果要換成明確的文字。工具正常完成卻沒有輸出是常態
 			// （讀到空檔案、grep 沒有命中），但把空字串原樣送出去，上游或
@@ -150,8 +209,10 @@ func (m *Model) messages(request domain.ModelRequest) []chatMessage {
 				content = emptyToolResult
 			}
 			messages = append(messages, chatMessage{Role: "tool", Content: content, ToolCallID: message.ToolCallID})
+			toolImages = append(toolImages, message.Images...)
 		}
 	}
+	attachToolImages()
 	if prompt := strings.TrimSpace(request.UserPrompt); prompt != "" {
 		messages = append(messages, chatMessage{Role: "user", Content: prompt})
 	}
@@ -168,10 +229,13 @@ func (m *Model) messages(request domain.ModelRequest) []chatMessage {
 // 只記結構，不記內容：需要回答的問題是形狀，而把整段對話抄進日誌檔的診斷
 // 不值得擁有。工具結果額外標出空與非空——空值被中途某一層的 omitempty
 // 吃掉，正是實際發生過的事故。
-func DescribeChatMessages(messages []chatMessage) string {
+func DescribeChatMessages(messages []chatMessage) string { return describeChatMessages(messages, 0) }
+
+func describeChatMessages(messages []chatMessage, start int) string {
 	var builder strings.Builder
-	for index, message := range messages {
-		if index > 0 {
+	for index := start; index < len(messages); index++ {
+		message := &messages[index]
+		if index > start {
 			builder.WriteString(" ")
 		}
 		builder.WriteString(strconv.Itoa(index))
@@ -189,10 +253,32 @@ func DescribeChatMessages(messages []chatMessage) string {
 				builder.WriteString("/" + shortCallID(call.ID))
 			}
 		default:
-			builder.WriteString(message.Role)
+			builder.WriteString(message.Role + imageShape(len(message.images)))
 		}
 	}
 	return builder.String()
+}
+
+// maxLoggedShapeBytes 限制單行結構摘要。歷史只追加不回改，較早的項目在先前請求的
+// 紀錄裡都出現過；長任務若每次都重印整串，512KB 的日誌緩衝很快就會被摘要占滿。
+const maxLoggedShapeBytes = 1_024
+
+// loggedShapeItems 是組出摘要尾段所需的項數：每一項連同分隔至少 6 個位元組，因此一定超過
+// maxLoggedShapeBytes，更早的項目不會出現在紀錄裡，也就不必為每次請求重新組出。
+const loggedShapeItems = 200
+
+func loggedShapeStart(count int) int { return max(0, count-loggedShapeItems) }
+
+// recentShape 只保留摘要尾段。每一項都帶有自己的索引，截短後仍可對照上游回報的位置。
+func recentShape(shape string) string {
+	if len(shape) <= maxLoggedShapeBytes {
+		return shape
+	}
+	tail := shape[len(shape)-maxLoggedShapeBytes:]
+	if _, rest, found := strings.Cut(tail, " "); found {
+		tail = rest
+	}
+	return "… " + tail
 }
 
 func functionTools(definitions []domain.ToolDefinition) []functionTool {
@@ -203,15 +289,6 @@ func functionTools(definitions []domain.ToolDefinition) []functionTool {
 			parameters = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
 		result = append(result, functionTool{Type: "function", Function: functionDefinition{Name: definition.Name, Description: definition.Description, Parameters: parameters}})
-	}
-	return result
-}
-
-func encodeToolCalls(calls []domain.ToolCall) []toolCall {
-	result := make([]toolCall, 0, len(calls))
-	for _, call := range calls {
-		arguments, _ := json.Marshal(call.Arguments)
-		result = append(result, toolCall{ID: call.ID, Type: "function", Function: functionCall{Name: call.Name, Arguments: string(arguments)}})
 	}
 	return result
 }
@@ -299,6 +376,12 @@ func (usage usagePayload) domainUsage(current domain.Usage) domain.Usage {
 	}
 	if usage.TotalTokens != 0 {
 		current.TotalTokens = usage.TotalTokens
+	}
+	if cached := max(usage.PromptTokensDetails.CachedTokens, usage.PromptCacheHitTokens); cached > 0 {
+		current.CacheReadTokens = cached
+	}
+	if written := usage.PromptTokensDetails.CacheWriteTokens; written > 0 {
+		current.CacheWriteTokens = written
 	}
 	return current
 }

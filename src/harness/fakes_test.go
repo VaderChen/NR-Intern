@@ -18,6 +18,30 @@ type memorySessions struct {
 	sequence int64
 	session  domain.Session
 	entries  []domain.SessionEntry
+	// promptState 是最近一次保存的提示狀態；onPromptState 供測試觀察保存的時機。
+	promptState   []byte
+	onPromptState func()
+}
+
+func (r *memorySessions) ReadPromptState(_ context.Context, sessionID string) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if sessionID != r.session.ID || r.promptState == nil {
+		return nil, domain.ErrNotFound
+	}
+	return r.promptState, nil
+}
+
+func (r *memorySessions) WritePromptState(_ context.Context, sessionID string, data []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if sessionID != r.session.ID {
+		return domain.ErrNotFound
+	}
+	if r.promptState = data; r.onPromptState != nil {
+		r.onPromptState()
+	}
+	return nil
 }
 
 func newMemorySessions(session domain.Session) *memorySessions {
@@ -78,6 +102,11 @@ func (r *memorySessions) ListEntriesAfter(ctx context.Context, sessionID string,
 	result := []domain.SessionEntry{}
 	for _, entry := range entries {
 		if entry.Sequence > afterSequence {
+			// 與 filestore 相同，不提供呼叫端聲明不需要的正文。
+			if _, found := ports.OmittedContent(ctx)[entry.Sequence]; found && entry.Message != nil {
+				message := *entry.Message
+				message.Content, entry.Message = "", &message
+			}
 			result = append(result, entry)
 		}
 	}
@@ -282,3 +311,24 @@ func (a *fakeApprovals) Wait(context.Context, string) (domain.ToolApprovalDecisi
 func (a *fakeApprovals) Decide(string, domain.ToolApprovalDecisionInput) error { return nil }
 
 func (a *fakeApprovals) Cancel(string) {}
+
+// steeringText 是模型這一輪看到的 Harness 指示：固定的階段與背景提示，加上附在歷史中的註記。
+func steeringText(request domain.ModelRequest) string {
+	parts := []string{request.PhasePrompt, request.ContextPrompt}
+	for _, message := range request.History {
+		if message.Metadata["phase"] == domain.MessagePhaseHarnessNote {
+			parts = append(parts, message.Content)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// shapeToolResults 截短整份清單，供測試比對實際送出的內容。
+func shapeToolResults(messages []domain.Message, maxCharacters int) ([]domain.Message, bool) {
+	result, shaped := make([]domain.Message, len(messages)), false
+	for index, message := range messages {
+		next, changed := shapeToolResult(message, maxCharacters)
+		result[index], shaped = next, shaped || changed
+	}
+	return result, shaped
+}

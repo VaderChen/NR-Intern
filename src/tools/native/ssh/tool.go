@@ -41,6 +41,8 @@ type Tool struct {
 type remoteCommandResult struct {
 	stdout             string
 	stderr             string
+	stdoutBytes        int64
+	stderrBytes        int64
 	stdoutCut          bool
 	stderrCut          bool
 	exitCode           int
@@ -192,6 +194,8 @@ func (t *Tool) executeRemoteCommand(ctx context.Context, invocation tools.Invoca
 	return remoteCommandResult{
 		stdout:             stdout.String(),
 		stderr:             stderr.String(),
+		stdoutBytes:        stdout.Total(),
+		stderrBytes:        stderr.Total(),
 		stdoutCut:          stdout.Truncated(),
 		stderrCut:          stderr.Truncated(),
 		exitCode:           exitCode,
@@ -210,8 +214,8 @@ func remoteCommandDetails(profileName string, result remoteCommandResult) map[st
 		"profile":             profileName,
 		"exit_code":           result.exitCode,
 		"duration_ms":         result.duration.Milliseconds(),
-		"stdout":              result.stdout,
-		"stderr":              result.stderr,
+		"stdout_bytes":        result.stdoutBytes,
+		"stderr_bytes":        result.stderrBytes,
 		"stdout_cut":          result.stdoutCut,
 		"stderr_cut":          result.stderrCut,
 		"timed_out":           result.timedOut,
@@ -431,8 +435,8 @@ func sshWaitInterrupted(call domain.ToolCall, profileName string, timeoutSeconds
 			details["execution_state"] = domain.ToolOutcomeUnknown
 		}
 		details["last_exit_code"] = last.exitCode
-		details["last_stdout"] = last.stdout
-		details["last_stderr"] = last.stderr
+		details["last_stdout_bytes"] = last.stdoutBytes
+		details["last_stderr_bytes"] = last.stderrBytes
 		details["last_check_timed_out"] = last.timedOut
 		details["last_connection_attempts"] = last.connectionAttempts
 		content += "\nlast check:\n" + formatRemoteCommandResult(last)

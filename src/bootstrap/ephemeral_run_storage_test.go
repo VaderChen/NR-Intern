@@ -89,7 +89,7 @@ func TestEphemeralRunEventsFollowTheirProject(t *testing.T) {
 	}
 }
 
-// runs.json 是單一檔案、每次 Save 整份重寫，沒辦法按根目錄分流。
+// runs.json 與異動檔都是單一檔案，沒辦法按根目錄分流。
 // Run.Input 存的是使用者提問原文，所以改成在寫入時濾掉。
 func TestEphemeralRunsStayOutOfRunsFile(t *testing.T) {
 	dataDir := t.TempDir()

@@ -4,6 +4,7 @@ import (
 	"AgenticService/src/domain"
 	"AgenticService/src/internal/logging"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -169,12 +170,12 @@ func appendTestMessage(t *testing.T, sessions *memorySessions, message domain.Me
 	}
 }
 
-// TestBudgetFallsBackWhenModelWindowUnknown 保留「未宣告限制」的既有行為。
+// 未宣告容量時，輸入與預留輸出共用保守的規劃視窗。
 func TestBudgetFallsBackWhenModelWindowUnknown(t *testing.T) {
 	manager := &ContextManager{Capabilities: &fakeCapabilities{}}
 	config := normalizeContextConfig(ContextConfig{MaxEstimatedTokens: 32_000})
 
-	if got, want := manager.budget(config, testSession()), 32_000; got != want {
+	if got, want := manager.budget(config, testSession()), 12_288; got != want {
 		t.Fatalf("budget = %d, want the configured fallback %d", got, want)
 	}
 }
@@ -219,7 +220,7 @@ func TestBudgetUsesReservedOutputWhenModelDeclaresNoOutputLimit(t *testing.T) {
 }
 
 func TestBudgetNeverInventsCapacityForTinyContextWindows(t *testing.T) {
-	manager := &ContextManager{Capabilities: &fakeCapabilities{capabilities: domain.ModelCapabilities{ContextWindow: 4_096}}}
+	manager := &ContextManager{Config: ContextConfig{ReservedOutputTokens: 4096}, Capabilities: &fakeCapabilities{capabilities: domain.ModelCapabilities{ContextWindow: 4_096}}}
 	config := normalizeContextConfig(ContextConfig{MaxEstimatedTokens: 32_000})
 
 	if got := manager.budget(config, testSession()); got != 0 {
@@ -471,5 +472,61 @@ func TestMaxHistoryCharactersPrefersProviderDeclaration(t *testing.T) {
 	none := &ContextManager{}
 	if got := none.maxHistoryCharacters(config, testSession()); got != 60_000 {
 		t.Fatalf("沒有能力來源時應沿用全域值，得到 %d", got)
+	}
+}
+
+func TestProjectionIncludesNewToolResultsOnlyForMatchingModel(t *testing.T) {
+	manager := &ContextManager{}
+	session := domain.Session{ProviderID: "p", Model: "m"}
+	items := []sequencedMessage{{Sequence: 1, Message: domain.Message{Role: "assistant", ProviderID: "p", Model: "m", Usage: &domain.Usage{InputTokens: 9642, OutputTokens: 6742}}}, {Sequence: 2, Message: domain.Message{Role: "tool", Content: strings.Repeat("工作結果", 500)}}}
+	input, projected := contextUsageProjection(manager.counter(), session, items, 0)
+	if input != 9642 || projected <= input || projected >= 16384 {
+		t.Fatalf("輸入 %d，含新增工具結果的估算 %d", input, projected)
+	}
+	session.Model = "other"
+	if _, projected = contextUsageProjection(manager.counter(), session, items, 0); projected != 0 {
+		t.Fatal("切換模型後引用舊用量")
+	}
+}
+
+// 被壓縮的歷史多半停在模型的回答；摘要請求仍要以使用者訊息結尾，否則有些伺服器會接著寫那則回答。
+func TestSummaryRequestStartsAndEndsWithUserMessage(t *testing.T) {
+	question, answer := domain.Message{Role: "user", Content: "提問"}, domain.Message{Role: "assistant", Content: "回答"}
+	// 前一次壓縮後，保留的歷史可能從模型回覆開始。
+	for name, test := range map[string]struct {
+		history []domain.Message
+		want    int
+	}{
+		"從提問開始": {[]domain.Message{question, answer}, 2},
+		"從回覆開始": {[]domain.Message{answer, question, answer}, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := &scriptedModel{responses: []domain.ModelResponse{{Content: "摘要"}}}
+			manager := &ContextManager{Model: model}
+			if _, err := manager.summarize(context.Background(), testSession(), "", sequenced(test.history...), normalizeContextConfig(ContextConfig{})); err != nil {
+				t.Fatal(err)
+			}
+			request := model.lastRequest()
+			if len(request.History) != test.want || request.History[0].Role != "user" || request.UserPrompt == "" {
+				t.Fatalf("摘要請求 = %+v", request)
+			}
+		})
+	}
+}
+
+// 上游執行網路搜尋時，輸入量是多次推論的合計；上下文長度以請求本身為準，再加上保存的搜尋結果。
+func TestContextUsageIgnoresRepeatedSearchInput(t *testing.T) {
+	counter := (&ContextManager{}).counter()
+	session := domain.Session{ProviderID: "p", Model: "m"}
+	reply := domain.Message{Role: "assistant", Content: "結論", ProviderID: "p", Model: "m", Usage: &domain.Usage{InputTokens: 90_000, OutputTokens: 50},
+		Continuation: &domain.ModelContinuation{Items: []json.RawMessage{json.RawMessage(`"` + strings.Repeat("e", 8_000) + `"`)}}}
+	history := []sequencedMessage{{Sequence: 1, Message: domain.Message{Role: "user", Content: "問題"}}, {Sequence: 2, Message: reply}}
+	if input, projected := contextUsageProjection(counter, session, history, 0); input != 90_000 || projected != 90_050 {
+		t.Fatalf("沒有搜尋時：%d %d", input, projected)
+	}
+	reply.Usage.RequestTokens, reply.Usage.WebSearches = 20_000, 3
+	estimated := counter.EstimateMessages([]domain.Message{reply})
+	if input, projected := contextUsageProjection(counter, session, history, 0); input != 20_000 || projected != 20_000+estimated || estimated < 1_000 {
+		t.Fatalf("使用搜尋時：%d %d（回覆估計 %d）", input, projected, estimated)
 	}
 }

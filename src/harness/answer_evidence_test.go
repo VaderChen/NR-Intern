@@ -9,9 +9,9 @@ import (
 // 數字就算是對的，使用者也無從判斷查了哪個服務、用什麼條件、資料是什麼時候的。
 func TestFinalizationPromptRequiresEvidenceInTheAnswer(t *testing.T) {
 	cases := map[string]string{
-		"normal":     finalizationPhasePrompt(2, 0, false, "", ""),
-		"forced":     finalizationPhasePrompt(8, 8, true, "", ""),
-		"loop guard": finalizationPhasePrompt(3, 0, true, "重複寫入同一檔案。", ""),
+		"normal":     convergencePhasePrompt(),
+		"forced":     forcedFinalizationPrompt(8, 8, ""),
+		"loop guard": forcedFinalizationPrompt(3, 0, "重複寫入同一檔案。"),
 	}
 	for name, prompt := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -24,8 +24,8 @@ func TestFinalizationPromptRequiresEvidenceInTheAnswer(t *testing.T) {
 	}
 }
 
-// 這段規則只能出現在工具結果已進入 history 的收斂階段；純聊天的回答不該被要求
-// 交代工具依據。
+// 這段規則只適用於工具結果已進入 history 的收斂階段；純聊天的回答不該被要求
+// 交代工具依據。收斂規則排在歷史之前且全程不變，因此由文字本身限定適用時機。
 func TestEvidenceRulesAreScopedToFinalization(t *testing.T) {
 	for name, prompt := range map[string]string{
 		"tool selection": toolSelectionPhasePrompt(false, nil),
@@ -35,5 +35,8 @@ func TestEvidenceRulesAreScopedToFinalization(t *testing.T) {
 		if strings.Contains(prompt, "實際查了什麼") {
 			t.Fatalf("%s prompt must not carry the answer evidence rules", name)
 		}
+	}
+	if !strings.Contains(convergencePhasePrompt(), "只在目前任務已取得 tool_result 後適用") {
+		t.Fatal("收斂規則必須限定只在已有工具結果時適用")
 	}
 }

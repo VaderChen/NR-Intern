@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"syscall"
-	"time"
 )
 
 func parentProcessAlive(pid int) bool {
@@ -19,20 +18,4 @@ func parentProcessAlive(pid int) bool {
 	}
 	err = process.Signal(syscall.Signal(0))
 	return err == nil || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EPERM)
-}
-
-func watchParentProcess(done <-chan struct{}, pid int, parentLost chan<- struct{}) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			if !backendParentAlive(pid) {
-				close(parentLost)
-				return
-			}
-		}
-	}
 }

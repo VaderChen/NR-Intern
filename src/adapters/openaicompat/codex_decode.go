@@ -3,7 +3,7 @@ package openaicompat
 import (
 	"AgenticService/src/domain"
 	"AgenticService/src/ports"
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +16,8 @@ type codexCompletedResponse struct {
 	Model  string            `json:"model"`
 	Output []codexOutputItem `json:"output"`
 	Usage  codexUsage        `json:"usage"`
+	// ServiceTier 是上游實際採用的層級，可能與要求的不同。
+	ServiceTier string `json:"service_tier"`
 }
 
 type codexOutputItem struct {
@@ -28,9 +30,10 @@ type codexOutputItem struct {
 }
 
 type codexUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
+	InputTokens        int                 `json:"input_tokens"`
+	InputTokensDetails cachedTokensPayload `json:"input_tokens_details"`
+	OutputTokens       int                 `json:"output_tokens"`
+	TotalTokens        int                 `json:"total_tokens"`
 }
 
 type codexStreamState struct {
@@ -56,27 +59,26 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 	}
 	var content strings.Builder
 	var reasoning strings.Builder
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	dataLines := []string{}
+	scanner := newStreamScanner(reader)
+	var pending streamData
 	eventName := ""
 	sawEvent := false
 	sawTerminal := false
 	var proxy proxyTerminalState
 
-	consume := func(name, data string) error {
-		data = strings.TrimSpace(data)
-		if data == "" {
+	consume := func(name string, data []byte) error {
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 {
 			return nil
 		}
-		if data == "[DONE]" {
+		if string(data) == "[DONE]" {
 			if err := proxy.failure(requestID, clientRequestID); err != nil {
 				return err
 			}
 			return &ProviderError{Operation: "Codex stream read", Message: "stream ended before response.completed", RequestID: requestID, ClientRequestID: clientRequestID, Retryable: true}
 		}
 		var event map[string]any
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
+		if err := json.Unmarshal(data, &event); err != nil {
 			return providerStreamDecodeError("Codex stream decode", err, requestID, clientRequestID)
 		}
 		sawEvent = true
@@ -96,6 +98,12 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 			default:
 				return nil
 			}
+		}
+		if eventType == "response.incomplete" && codexOutputLimitReached(event) {
+			// 達到輸出上限不是連線失敗：重送相同請求多半仍會達到上限。保留已產生的內容與用量，
+			// 交由 Harness 以截斷的回覆處理。
+			result.StopReason = "length"
+			eventType = "response.completed"
 		}
 		switch eventType {
 		case "response.created":
@@ -176,6 +184,7 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 					return err
 				}
 				result.Usage = completed.Usage.domainUsage()
+				result.Usage.Fast = isFastTier(completed.ServiceTier)
 				if err := emitUsage(sink, result.Usage); err != nil {
 					return err
 				}
@@ -190,18 +199,18 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 	}
 
 	flush := func() error {
-		if len(dataLines) == 0 {
+		if len(pending) == 0 {
 			eventName = ""
 			return nil
 		}
-		err := consume(eventName, strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
+		err := consume(eventName, pending)
+		pending = pending[:0]
 		eventName = ""
 		return err
 	}
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
+		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
+		if len(line) == 0 {
 			if err := flush(); err != nil {
 				return domain.ModelResponse{}, err
 			}
@@ -210,19 +219,15 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 			}
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
+		if line[0] == ':' || pending.add(line) {
 			continue
 		}
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		if name, found := bytes.CutPrefix(line, []byte("event:")); found {
+			eventName = string(bytes.TrimSpace(name))
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			continue
-		}
-		if strings.HasPrefix(strings.TrimSpace(line), "{") {
-			if err := consume(eventName, strings.TrimSpace(line)); err != nil {
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+			if err := consume(eventName, line); err != nil {
 				return domain.ModelResponse{}, err
 			}
 			if sawTerminal {
@@ -250,13 +255,16 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 		result.Content = "上游模型拒絕此要求，未提供進一步原因。"
 	}
 	result.Reasoning = strings.TrimSpace(reasoning.String())
+	if result.StopReason == "length" && !state.refused {
+		return result, nil
+	}
 	if len(state.reasoningItems) > 0 {
 		indexes := make([]int, 0, len(state.reasoningItems))
 		for index := range state.reasoningItems {
 			indexes = append(indexes, index)
 		}
 		sort.Ints(indexes)
-		result.Continuation = &domain.ModelContinuation{Protocol: "responses"}
+		result.Continuation = &domain.ModelContinuation{Protocol: codexContinuationProtocol}
 		for _, index := range indexes {
 			result.Continuation.Items = append(result.Continuation.Items, state.reasoningItems[index])
 		}
@@ -266,16 +274,25 @@ func decodeCodexStream(reader io.Reader, fallbackModel, requestID, clientRequest
 		return result, nil // 拒答時不解析或派送伴隨的工具呼叫，也不觸發協定修復重試。
 	}
 	calls, err := finalizeCalls(state.partials)
-	if err != nil {
+	if err = acceptCompleteToolCalls(&result, calls, err); err != nil {
 		return domain.ModelResponse{}, err
 	}
-	result.ToolCalls = calls
+	if result.StopReason != "" {
+		return result, nil
+	}
 	if len(calls) > 0 {
 		result.StopReason = "tool_calls"
 	} else {
 		result.StopReason = "stop"
 	}
 	return result, nil
+}
+
+// codexOutputLimitReached 判斷未完成的回覆是否因為達到輸出上限；其他原因（例如內容過濾）仍視為失敗。
+func codexOutputLimitReached(event map[string]any) bool {
+	response, _ := event["response"].(map[string]any)
+	details, _ := response["incomplete_details"].(map[string]any)
+	return stringValue(details["reason"]) == "max_output_tokens"
 }
 
 func codexContentKey(event map[string]any) string {
@@ -380,7 +397,7 @@ func consumeCodexCompleted(completed codexCompletedResponse, content *strings.Bu
 }
 
 func (usage codexUsage) domainUsage() domain.Usage {
-	return domain.Usage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens}
+	return domain.Usage{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens, CacheReadTokens: usage.InputTokensDetails.CachedTokens, CacheWriteTokens: usage.InputTokensDetails.CacheWriteTokens}
 }
 
 func emitModelDelta(sink ports.ModelEventSink, eventType, delta string) error {

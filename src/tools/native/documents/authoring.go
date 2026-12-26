@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -164,7 +166,11 @@ func (t *CreateTool) Execute(ctx context.Context, invocation tools.Invocation, _
 		return domain.ToolExecution{}, err
 	}
 	var request documentCreateRequest
-	if err := decodeAuthoringArguments(invocation.Call.Arguments, t.MaxInputBytes, &request); err != nil {
+	arguments, err := dropUnusedBlockRows(invocation.Call.Arguments)
+	if err != nil {
+		return documentFailure(invocation.Call, err.Error()), nil
+	}
+	if err := decodeAuthoringArguments(arguments, t.MaxInputBytes, &request); err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
 	roots := invocation.SandboxRoots()
@@ -228,7 +234,7 @@ func (t *CreateTool) Execute(ctx context.Context, invocation tools.Invocation, _
 	if info, statErr := os.Stat(outputPath); statErr == nil {
 		mode = info.Mode().Perm()
 	}
-	if err := toolutil.AtomicWriteFile(outputPath, authored.Data, mode, request.Overwrite); err != nil {
+	if err := toolutil.AtomicWriteFile(outputPath, authored.Data, mode, request.Overwrite, invocation.BeforeWrite); err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
 	displayPath := toolutil.DisplayPathInRoots(roots, outputPath)
@@ -312,7 +318,7 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 	if outputInfo, statErr := os.Stat(outputPath); statErr == nil {
 		mode = outputInfo.Mode().Perm()
 	}
-	if err := toolutil.AtomicWriteFile(outputPath, authored.Data, mode, request.Overwrite); err != nil {
+	if err := toolutil.AtomicWriteFile(outputPath, authored.Data, mode, request.Overwrite, invocation.BeforeWrite); err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
 	displayPath := toolutil.DisplayPathInRoots(roots, outputPath)
@@ -332,6 +338,73 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 		Content:    fmt.Sprintf("created edited %s copy at %s (%d bytes); source was preserved", strings.ToUpper(string(format)), displayPath, len(authored.Data)),
 		Details:    details,
 	}, nil
+}
+
+// dropUnusedBlockRows 處理標題與段落夾帶的 rows，這個欄位只有 table 會用到。
+//
+// 小型模型常替每個區塊都填 rows，格式又不對，整份文件因此建立失敗。內容已經在 text 裡就
+// 直接忽略；text 沒有的內容不能默默丟掉，在寫檔前回報，讓模型改放到正確的區塊。
+func dropUnusedBlockRows(arguments map[string]any) (map[string]any, error) {
+	blocks, ok := arguments["blocks"].([]any)
+	if !ok {
+		return arguments, nil
+	}
+	var cleaned []any
+	for index, value := range blocks {
+		block, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		rows, present := block["rows"]
+		kind, _ := block["type"].(string)
+		kind = strings.ToLower(strings.TrimSpace(kind))
+		if !present || kind == "" || kind == "table" {
+			continue
+		}
+		text, _ := block["text"].(string)
+		if !textContainsCells(text, rows) {
+			return nil, fmt.Errorf("blocks[%d] 的 type 是 %s，rows 只有 table 會使用，而其中有 text 沒有的內容。文件尚未建立；"+
+				`請把這些內容改成各自的 paragraph 或 bullet 區塊，要做成表格就另加 {"type":"table","rows":[["欄位","內容"],["A","1"]]}，並移除這裡的 rows`, index, kind)
+		}
+		if cleaned == nil {
+			cleaned = slices.Clone(blocks)
+		}
+		copied := maps.Clone(block)
+		delete(copied, "rows")
+		cleaned[index] = copied
+	}
+	if cleaned == nil {
+		return arguments, nil
+	}
+	result := maps.Clone(arguments)
+	result["blocks"] = cleaned
+	return result, nil
+}
+
+func textContainsCells(text string, value any) bool {
+	switch typed := value.(type) {
+	case nil:
+		return true
+	case []any:
+		for _, item := range typed {
+			if !textContainsCells(text, item) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		for _, item := range typed {
+			if !textContainsCells(text, item) {
+				return false
+			}
+		}
+		return true
+	case string:
+		return strings.Contains(text, strings.TrimSpace(typed))
+	default:
+		encoded, err := json.Marshal(typed)
+		return err == nil && strings.Contains(text, string(encoded))
+	}
 }
 
 func decodeAuthoringArguments(arguments map[string]any, maxBytes int, target any) error {
@@ -369,6 +442,9 @@ func authoringDecodeError(err error) error {
 // authoringFieldHint 針對實際踩過的欄位給出可以照抄的正確寫法。
 func authoringFieldHint(field string) string {
 	switch {
+	case field == "cell_updates":
+		return `cell_updates 是陣列，不是字串；收到字串通常代表其中的 JSON 有語法錯誤。直接給陣列：` +
+			`"cell_updates": [{"sheet":"明細","cell":"A1","value":"批號"}]。內容多時改用 sheets 與 rows，括號比較不容易寫錯。`
 	case strings.Contains(field, ".rows"):
 		return `表格的 rows 是「陣列的陣列」，每一列是一組儲存格：` +
 			`"rows": [["批號","數量"],["A-001","264"]]。不要把一列寫成物件，也不要把整張表寫成單層陣列。`
@@ -399,6 +475,8 @@ func resolveAuthoringOutput(roots []string, requested string, createParent bool)
 		if err := os.MkdirAll(filepath.Dir(outputPath), 0o750); err != nil {
 			return "", err
 		}
+	} else if err := toolutil.RequireParentDirectory(roots, outputPath); err != nil {
+		return "", err
 	}
 	if info, statErr := os.Stat(outputPath); statErr == nil && !info.Mode().IsRegular() {
 		return "", fmt.Errorf("path is not a regular file")
@@ -492,7 +570,7 @@ func documentCreateSchema() map[string]any {
 			"type":  map[string]any{"type": "string", "enum": []string{"heading", "paragraph", "bullet", "numbered", "table", "page_break"}},
 			"text":  map[string]any{"type": "string", "description": "文件顯示文字，不是原始碼插槽；HTML 模式會跳脫標籤，需要可執行網頁請使用 file_write"},
 			"level": map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
-			"rows":  map[string]any{"type": "array", "items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}},
+			"rows":  map[string]any{"type": "array", "description": "只有 type 為 table 時填寫，每一列是一個字串陣列；其他區塊不要填", "items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}},
 		},
 		"required": []string{"type"},
 	}

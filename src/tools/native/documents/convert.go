@@ -94,7 +94,7 @@ func (t *ConvertTool) Execute(ctx context.Context, invocation tools.Invocation, 
 		return documentFailure(invocation.Call, fmt.Sprintf("validate converted document: %v", err)), nil
 	}
 	overwrite := toolutil.Bool(invocation.Call.Arguments, "overwrite", false)
-	if err := toolutil.AtomicWriteFile(outputPath, converted, info.Mode().Perm(), overwrite); err != nil {
+	if err := toolutil.AtomicWriteFile(outputPath, converted, info.Mode().Perm(), overwrite, invocation.BeforeWrite); err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
 	displayPath := toolutil.DisplayPathInRoots(roots, outputPath)

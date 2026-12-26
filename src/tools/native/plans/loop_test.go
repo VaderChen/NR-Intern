@@ -131,7 +131,7 @@ func TestInterruptToolPassesReasonAndNote(t *testing.T) {
 	if loops.gotReason != "需要使用者確認資料庫連線" || loops.gotNote != "已完成步驟一的前置檢查" {
 		t.Fatalf("理由與交接應原樣傳遞：%q / %q", loops.gotReason, loops.gotNote)
 	}
-	if !strings.Contains(execution.Content, "\"resumable\": true") {
+	if !strings.Contains(execution.Content, "\"resumable\":true") {
 		t.Fatalf("中斷後應可續跑：%s", execution.Content)
 	}
 }

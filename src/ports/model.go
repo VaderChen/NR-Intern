@@ -3,6 +3,7 @@ package ports
 import (
 	"AgenticService/src/domain"
 	"context"
+	"time"
 )
 
 type ModelEventSink func(domain.ModelEvent) error
@@ -38,6 +39,13 @@ type ProviderUsageRefresher interface {
 // Workspace、Session 與 Run 三層都可以覆寫 model，因此預算不能綁在單一全域設定值。
 type ModelCatalog interface {
 	Capabilities(providerID, model string) domain.ModelCapabilities
+}
+
+// ModelLimitResolver 由能查詢模型目錄的 ModelCatalog 選擇性實作。
+type ModelLimitResolver interface {
+	// ResolveModelLimits 在容量未知時啟動或沿用進行中的目錄查詢，最多等待 wait；
+	// 逾時或失敗不是錯誤，呼叫端以 Capabilities 取得目前已知的結果。
+	ResolveModelLimits(ctx context.Context, providerID, model string, wait time.Duration)
 }
 
 // ProviderCatalog 是可路由多種 Provider adapter 的 Model；Harness 仍只依賴 Model。

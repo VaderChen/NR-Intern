@@ -23,7 +23,15 @@ type AgentEngine interface {
 	ListEntries(context.Context, string) ([]domain.SessionEntry, error)
 	// ListEntriesPage 讓分頁在儲存層生效，不必為了一頁載入整份 transcript。
 	ListEntriesPage(context.Context, string, int64, int) ([]domain.SessionEntry, bool, error)
+	// ListConversationPage 只回傳畫面需要的內容，另外回報讀到的最後序號。
+	ListConversationPage(context.Context, string, int64, int) ([]domain.SessionEntry, int64, bool, error)
 	// CompactSession 手動壓縮對話歷史，不看自動壓縮的門檻。
 	CompactSession(context.Context, string) (domain.ContextCompactionResult, error)
 	Run(context.Context, domain.RunInput, AgentEventSink) (domain.RunResult, error)
+}
+
+// SessionForkEngine 由支援對話分支的引擎實作。
+type SessionForkEngine interface {
+	// ForkSession 從指定的位置建立新的對話；來源對話不受影響。
+	ForkSession(ctx context.Context, sessionID string, input domain.ForkSessionInput) (domain.Session, error)
 }

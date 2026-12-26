@@ -26,6 +26,7 @@ func (s *Service) CreateSession(ctx context.Context, agentID string, input domai
 	input.ThinkingMode = thinkingMode
 	input.Metadata = valueutil.CloneMap(input.Metadata)
 	delete(input.Metadata, "workspace_root")
+	delete(input.Metadata, domain.SessionMetadataForkedFrom)
 	delete(input.Metadata, "sandbox_roots")
 	if err := s.validateSessionPlacement(ctx, input.WorkspaceID, input.ProjectID); err != nil {
 		return domain.Session{}, err
@@ -177,7 +178,7 @@ func (s *Service) deleteSessionLocked(ctx context.Context, engine ports.AgentEng
 		}
 	}
 	if store, ok := s.runs.(ports.SessionRunDeleter); ok {
-		values, err := s.runs.List(ctx, sessionID)
+		values, err := s.ListRunStates(ctx, sessionID)
 		if err != nil {
 			return err
 		}
@@ -377,6 +378,15 @@ func (s *Service) ListMessages(ctx context.Context, sessionID string) ([]domain.
 	return engine.ListMessages(ctx, sessionID)
 }
 
+// VisitMessages 與 ListMessages 相同，但逐筆交給 visit，不必把整段對話留在記憶體。
+func (s *Service) VisitMessages(ctx context.Context, sessionID string, visit func(domain.Message) error) error {
+	engine, _, err := s.resolveSession(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	return ports.VisitMessages(ctx, engine, sessionID, "", visit)
+}
+
 // RetractMessages 支援「重新提問」：把最後一則使用者訊息與其後的回答、工具過程
 // 移出對話，讓同一個問題可以在乾淨的狀態下重跑。有 Run 在跑時不接受，否則會與
 // 正在寫入 transcript 的流程互相踩踏。
@@ -410,6 +420,15 @@ func (s *Service) ListEntriesPage(ctx context.Context, sessionID string, afterSe
 	return engine.ListEntriesPage(ctx, sessionID, afterSequence, limit)
 }
 
+// ListConversationPage 只讀取畫面需要的內容，不解碼與傳送工具結果全文。
+func (s *Service) ListConversationPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, int64, bool, error) {
+	engine, _, err := s.resolveSession(ctx, sessionID)
+	if err != nil {
+		return nil, afterSequence, false, err
+	}
+	return engine.ListConversationPage(ctx, sessionID, afterSequence, limit)
+}
+
 // CompactSession 手動壓縮 Session 的對話歷史。
 //
 // 有 Run 在跑時拒絕：壓縮會寫入 transcript，而 Run 正在同一份 transcript 上讀寫，
@@ -419,7 +438,7 @@ func (s *Service) CompactSession(ctx context.Context, sessionID string) (domain.
 	if err != nil {
 		return domain.ContextCompactionResult{}, err
 	}
-	runs, err := s.runs.List(ctx, session.ID)
+	runs, err := s.ListRunStates(ctx, session.ID)
 	if err != nil {
 		return domain.ContextCompactionResult{}, err
 	}
@@ -433,6 +452,16 @@ func (s *Service) CompactSession(ctx context.Context, sessionID string) (domain.
 }
 
 func (s *Service) decorateSessionsUsage(ctx context.Context, sessions []domain.Session) ([]domain.Session, error) {
+	if reader, ok := s.runs.(ports.RunUsageBySessionReader); ok && len(sessions) > 1 {
+		values, err := reader.ListRunUsageBySession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for index := range sessions {
+			sessions[index].Usage = summarizeUsageSnapshots(values[sessions[index].ID])
+		}
+		return sessions, nil
+	}
 	for index := range sessions {
 		value, err := s.decorateSessionUsage(ctx, sessions[index])
 		if err != nil {
@@ -452,7 +481,7 @@ func (s *Service) decorateSessionUsage(ctx context.Context, session domain.Sessi
 		session.Usage = summarizeUsageSnapshots(values)
 		return session, nil
 	}
-	runs, err := s.runs.List(ctx, session.ID)
+	runs, err := s.ListRunStates(ctx, session.ID)
 	if err != nil {
 		return domain.Session{}, err
 	}

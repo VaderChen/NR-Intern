@@ -96,6 +96,9 @@ func TestProviderSettingsSaveDeleteSmoke(t *testing.T) {
 	view := providerSettingsView(r.Config, auth)
 	for i := range view.Providers {
 		view.Providers[i].DisplayName = "更新名稱"
+		if settings := view.Providers[i].OpenAICompatible; settings != nil {
+			settings.FastMode, settings.MessageThreads, settings.WebSearch = true, true, true
+		}
 	}
 	saved, err := r.UpdateProviderSettings(ctx, domain.UpdateProviderSettingsInput{DefaultProviderID: "primary", Providers: view.Providers})
 	if err != nil {
@@ -106,6 +109,12 @@ func TestProviderSettingsSaveDeleteSmoke(t *testing.T) {
 		if p.ID == "primary" {
 			primary = p
 		}
+	}
+	if !primary.OpenAICompatible.FastMode {
+		t.Fatal("快速模式沒有儲存")
+	}
+	if !primary.OpenAICompatible.MessageThreads || !primary.OpenAICompatible.WebSearch {
+		t.Fatal("訊息執行緒或網路搜尋沒有儲存")
 	}
 	deleteInput := domain.UpdateProviderSettingsInput{DefaultProviderID: "primary", Providers: []domain.ProviderSetting{primary}}
 	deleted, err := r.UpdateProviderSettings(ctx, deleteInput)

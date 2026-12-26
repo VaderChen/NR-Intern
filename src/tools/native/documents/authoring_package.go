@@ -12,15 +12,20 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxExpandedPackageBytes = int64(256 * 1024 * 1024)
 
-func buildOpenXMLPackage(ctx context.Context, entries map[string][]byte) ([]byte, error) {
+// buildOpenXMLPackage 依名稱順序寫入各部件。streams 的內容直接寫進壓縮檔，用於大小隨資料增加的部件。
+func buildOpenXMLPackage(ctx context.Context, entries map[string][]byte, streams map[string]func(io.Writer) error) ([]byte, error) {
 	var output bytes.Buffer
 	archive := zip.NewWriter(&output)
-	names := make([]string, 0, len(entries))
+	names := make([]string, 0, len(entries)+len(streams))
 	for name := range entries {
+		names = append(names, name)
+	}
+	for name := range streams {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -36,7 +41,12 @@ func buildOpenXMLPackage(ctx context.Context, entries map[string][]byte) ([]byte
 			_ = archive.Close()
 			return nil, fmt.Errorf("create Open XML part %s: %w", name, err)
 		}
-		if _, err := writer.Write(entries[name]); err != nil {
+		if stream := streams[name]; stream != nil {
+			err = stream(writer)
+		} else {
+			_, err = writer.Write(entries[name])
+		}
+		if err != nil {
 			_ = archive.Close()
 			return nil, fmt.Errorf("write Open XML part %s: %w", name, err)
 		}
@@ -152,6 +162,16 @@ func xmlText(value string) string {
 	var output bytes.Buffer
 	_ = xml.EscapeText(&output, []byte(value))
 	return output.String()
+}
+
+// appendXMLText 與 xmlText 相同；多數文字不含需要處理的字元，可以直接附加。
+func appendXMLText(output []byte, value string) []byte {
+	for _, character := range value {
+		if character < 0x20 || strings.ContainsRune(`"'&<>`, character) || character == utf8.RuneError || character == 0xFFFE || character == 0xFFFF {
+			return append(output, xmlText(value)...)
+		}
+	}
+	return append(output, value...)
 }
 
 func xmlAttributeText(value string) string {

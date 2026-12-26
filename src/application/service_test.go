@@ -120,6 +120,10 @@ func (e *fakeEngine) ListEntriesPage(context.Context, string, int64, int) ([]dom
 	return nil, false, nil
 }
 
+func (e *fakeEngine) ListConversationPage(_ context.Context, _ string, after int64, _ int) ([]domain.SessionEntry, int64, bool, error) {
+	return nil, after, false, nil
+}
+
 func (e *fakeEngine) CompactSession(context.Context, string) (domain.ContextCompactionResult, error) {
 	return domain.ContextCompactionResult{Compacted: true, Reason: "manual"}, nil
 }
@@ -239,6 +243,11 @@ func lockedPolicy() domain.PermissionPolicy {
 	return domain.PermissionPolicy{DefaultProfile: "default", ElevatedProfiles: []string{"trusted"}}
 }
 
+type providerFailure string
+
+func (f providerFailure) Error() string               { return "synthetic provider failure" }
+func (f providerFailure) ProviderFailureKind() string { return string(f) }
+
 func TestClassifyRunFailure(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -248,6 +257,9 @@ func TestClassifyRunFailure(t *testing.T) {
 	}{
 		{name: "provider protocol", cause: fmt.Errorf("%w: missing tool_calls", domain.ErrProviderProtocol), code: "provider_protocol_incompatible"},
 		{name: "invalid input", cause: fmt.Errorf("%w: malformed request", domain.ErrInvalidInput), code: "invalid_input"},
+		{name: "provider failure", cause: fmt.Errorf("compact: %w", providerFailure(domain.ProviderAuthFailed)), code: "provider_auth_failed", retryable: true},
+		{name: "unclassified provider failure", cause: providerFailure(""), code: "agent_run_failed", retryable: true},
+		{name: "protocol failure wins over its cause", cause: fmt.Errorf("%w: %w", domain.ErrProviderProtocol, providerFailure(domain.ProviderRequestRejected)), code: "provider_protocol_incompatible"},
 		{name: "transient agent failure", cause: errors.New("provider unavailable"), code: "agent_run_failed", retryable: true},
 	}
 	for _, test := range tests {

@@ -23,6 +23,7 @@ import (
 	nativememories "AgenticService/src/tools/native/memories"
 	nativenetwork "AgenticService/src/tools/native/network"
 	nativeplans "AgenticService/src/tools/native/plans"
+	nativeresults "AgenticService/src/tools/native/results"
 	nativeshell "AgenticService/src/tools/native/shell"
 	nativessh "AgenticService/src/tools/native/ssh"
 	nativewait "AgenticService/src/tools/native/wait"
@@ -67,6 +68,8 @@ type Runtime struct {
 	ProviderAuth *providerauth.Manager
 	// HTTPFetch 保留參考，讓管理介面的開關不必重啟後端就能生效。
 	HTTPFetch *nativenetwork.Tool
+	// FileHistory 保留參考，讓管理介面的開關不必重啟後端就能生效。
+	FileHistory *filestore.FileHistoryRepository
 	// cleanupEphemeralSessions 在正常關閉時清除隔離 Project 的對話；啟動清理則處理
 	// 異常終止來不及執行這個步驟的情況。
 	cleanupEphemeralSessions func(context.Context) error
@@ -135,6 +138,11 @@ type RedactedConfig struct {
 	ExtendedTools          bool                                    `json:"extended_tools"`
 	ToolCallMode           string                                  `json:"tool_call_mode"`
 	ToolRetrieval          bool                                    `json:"tool_retrieval"`
+	ProjectDocuments       bool                                    `json:"project_documents"`
+	ImageInput             bool                                    `json:"image_input"`
+	PDFInput               bool                                    `json:"pdf_input"`
+	FileHistory            bool                                    `json:"file_history"`
+	Subtasks               bool                                    `json:"subtasks"`
 	MemorySpace            bool                                    `json:"memory_space"`
 	MemoryIsolatedProjects bool                                    `json:"memory_isolated_projects"`
 	Context                harness.ContextConfig                   `json:"context"`
@@ -158,9 +166,10 @@ type ManagementDiagnostics struct {
 
 func Build(config Config) (*Runtime, error) {
 	// 必須在任何 repository、排程與背景執行緒啟動前套用，不能混用舊快取。
-	if applied, err := applyPendingRestore(config.DataDir); err != nil {
+	restored, err := applyPendingRestore(config.DataDir)
+	if err != nil {
 		return nil, err
-	} else if applied {
+	} else if restored {
 		var err error
 		config, err = reloadRestoredSettings(config)
 		if err != nil {
@@ -208,6 +217,15 @@ func Build(config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	images, err := filestore.NewImageRepository(config.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	fileHistory, err := filestore.NewFileHistoryRepository(config.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	fileHistory.SetEnabled(config.FileHistory)
 	projects, err := filestore.NewProjectRepository(config.DataDir)
 	if err != nil {
 		return nil, err
@@ -219,6 +237,8 @@ func Build(config Config) (*Runtime, error) {
 	sessions.SetSessionIDFactory(newEphemeralSessionIDFactory(projects, logger))
 	// 附件放在 Session 目錄底下，用同一個解析器就會跟著對話走。
 	attachments.SetProjectRoots(sessionRoots)
+	images.SetProjectRoots(sessionRoots)
+	fileHistory.SetProjectRoots(sessionRoots)
 	storedProjects, err := projects.List(context.Background())
 	if err != nil {
 		return nil, err
@@ -302,6 +322,7 @@ func Build(config Config) (*Runtime, error) {
 		&nativeplans.CreateTool{Repository: plans, Loops: planLoops},
 		nativeplans.NewUpdateStepTool(plans, sessions),
 		nativeplans.NewInterruptTool(planLoops),
+		nativeresults.NewReadTool(sessions),
 		nativefiles.NewDirectoryListTool(config.MaxToolOutputBytes, 10_000),
 		nativefiles.NewDirectoryCreateTool(),
 		nativefiles.NewReadTool(config.MaxToolOutputBytes),
@@ -320,6 +341,7 @@ func Build(config Config) (*Runtime, error) {
 		nativedocuments.NewPDFPagesTool(config.MaxFileInputBytes, 128*1024*1024),
 		nativedocuments.NewRenderTool(128*1024*1024, config.MaxToolOutputBytes),
 		nativeshell.New(config.MaxToolOutputBytes, 30*time.Minute),
+		nativeshell.NewJobTool(),
 		nativewait.New(30 * time.Minute),
 	}
 	httpFetch := nativenetwork.New(nativenetwork.Options{
@@ -362,7 +384,10 @@ func Build(config Config) (*Runtime, error) {
 		AllowedNames:  EffectiveAllowedTools(config),
 		AllowElevated: config.AllowElevatedTools,
 		Permissions:   config.Permissions,
+		FileHistory:   fileHistory,
 		Logger:        logger,
+		// 內建工具的定義在建立後固定；隨設定改變的只有 memory_remember，已實作 VariableDefinition。
+		ReuseDefinitions: true,
 	}, nativeToolValues...)
 	if err != nil {
 		return nil, err
@@ -378,14 +403,7 @@ func Build(config Config) (*Runtime, error) {
 	}
 	// mcpManager 在上方已檢查建立錯誤，此處必為非 nil；見 tools.RemoteToolSource 的說明。
 	toolRuntime := &tools.Runtime{Native: nativeTools, MCP: mcpManager}
-	approvalToolNames := []string{}
-	for _, nativeTool := range nativeToolValues {
-		if definition := nativeTool.Definition(); definition.RequiresPermission {
-			approvalToolNames = append(approvalToolNames, definition.Name)
-		}
-	}
-	approvalToolNames = append(approvalToolNames, "mcp__*")
-	approvalCoordinator := approval.NewCoordinator(approvalToolNames)
+	approvalCoordinator := approval.NewCoordinator(approvalToolNames(nativeToolValues))
 	runner := &harness.Runner{
 		Model:                 model,
 		Tools:                 toolRuntime,
@@ -393,6 +411,12 @@ func Build(config Config) (*Runtime, error) {
 		Plans:                 plans,
 		ToolCallMode:          harness.NormalizeToolCallMode(config.ToolCallMode),
 		ToolRetrievalDisabled: !config.ToolRetrieval,
+		ProjectDocuments:      config.ProjectDocuments,
+		Images:                images,
+		ImageInput:            config.ImageInput,
+		PDFInput:              config.PDFInput,
+		FileHistory:           fileHistory,
+		Subtasks:              config.Subtasks,
 		Context: &harness.ContextManager{
 			Model:        model,
 			Sessions:     sessions,
@@ -407,7 +431,11 @@ func Build(config Config) (*Runtime, error) {
 		Budget:                 runBudgetFromConfig(config),
 		MaxAutonomousToolTurns: config.MaxAutonomousToolTurns,
 		MaxCompletionChecks:    config.MaxCompletionChecks,
+		Clock:                  time.Now,
 		SystemPrompt:           systemPrompt(),
+		BeforeTool:             nativeshell.BeforeTool(config.ToolHooks, logger.With("component", "tool-hook")),
+		AfterTool:              nativeshell.AfterTool(config.ToolHooks, logger.With("component", "tool-hook")),
+		BeforeFinish:           nativeshell.BeforeFinish(config.ToolHooks, logger.With("component", "tool-hook")),
 	}
 	agent, err := harnessagent.New(domain.AgentDescriptor{
 		ID:          "general-agent",
@@ -448,6 +476,7 @@ func Build(config Config) (*Runtime, error) {
 		Memories:               memoryRepository,
 		Plans:                  plans,
 		Attachments:            attachments,
+		FileHistory:            fileHistory,
 		Schedules:              schedules,
 		Notifications:          notifications,
 		NotificationsEnabled:   config.NotificationsEnabled,
@@ -481,6 +510,7 @@ func Build(config Config) (*Runtime, error) {
 		Agent:         agent,
 		ProviderAuth:  providerAuth,
 		HTTPFetch:     httpFetch,
+		FileHistory:   fileHistory,
 		logger:        logger,
 		cleanupEphemeralSessions: func(ctx context.Context) error {
 			currentProjects, err := projects.List(ctx)
@@ -517,6 +547,8 @@ func Build(config Config) (*Runtime, error) {
 		MCPSettings:                    runtime.MCPSettings,
 		UpdateMCPSettings:              runtime.UpdateMCPSettings,
 		TestMCP:                        runtime.TestMCP,
+		MCPPrompts:                     runtime.MCPPrompts,
+		GetMCPPrompt:                   runtime.GetMCPPrompt,
 		ReverseProxyStatus:             runtime.ReverseProxyStatus,
 		UpdateReverseProxy:             runtime.UpdateReverseProxy,
 		StartReverseProxy:              runtime.StartReverseProxy,
@@ -629,6 +661,21 @@ func (r *Runtime) UpdateServiceSettings(ctx context.Context, input domain.Update
 	if input.ToolRetrieval != nil {
 		updatedConfig.ToolRetrieval = *input.ToolRetrieval
 	}
+	if input.ProjectDocuments != nil {
+		updatedConfig.ProjectDocuments = *input.ProjectDocuments
+	}
+	if input.ImageInput != nil {
+		updatedConfig.ImageInput = *input.ImageInput
+	}
+	if input.PDFInput != nil {
+		updatedConfig.PDFInput = *input.PDFInput
+	}
+	if input.FileHistory != nil {
+		updatedConfig.FileHistory = *input.FileHistory
+	}
+	if input.Subtasks != nil {
+		updatedConfig.Subtasks = *input.Subtasks
+	}
 	if input.MemorySpace != nil {
 		updatedConfig.MemorySpace = *input.MemorySpace
 	}
@@ -667,6 +714,13 @@ func (r *Runtime) UpdateServiceSettings(ctx context.Context, input domain.Update
 	if r.Agent != nil {
 		r.Agent.SetToolCallMode(harness.NormalizeToolCallMode(updatedConfig.ToolCallMode))
 		r.Agent.SetToolRetrieval(updatedConfig.ToolRetrieval)
+		r.Agent.SetProjectDocuments(updatedConfig.ProjectDocuments)
+		r.Agent.SetImageInput(updatedConfig.ImageInput)
+		r.Agent.SetPDFInput(updatedConfig.PDFInput)
+		r.Agent.SetSubtasks(updatedConfig.Subtasks)
+	}
+	if r.FileHistory != nil {
+		r.FileHistory.SetEnabled(updatedConfig.FileHistory)
 	}
 	if r.MemoryManager != nil {
 		r.MemoryManager.SetSpaceEnabled(updatedConfig.MemorySpace)
@@ -690,6 +744,11 @@ func serviceSettingsFromConfig(config Config) domain.ServiceSettings {
 		ExtendedTools:          config.ExtendedTools,
 		ToolCallMode:           string(harness.NormalizeToolCallMode(config.ToolCallMode)),
 		ToolRetrieval:          config.ToolRetrieval,
+		ProjectDocuments:       config.ProjectDocuments,
+		ImageInput:             config.ImageInput,
+		PDFInput:               config.PDFInput,
+		FileHistory:            config.FileHistory,
+		Subtasks:               config.Subtasks,
 		MemorySpace:            config.MemorySpace,
 		MemoryIsolatedProjects: config.MemoryIsolatedProjects,
 	}
@@ -711,6 +770,17 @@ func runBudgetFromConfig(config Config) domain.RunBudget {
 	}
 }
 
+// approvalToolNames 列出需要核准的工具。唯讀工具不需要核准；RequiresPermission 只決定哪些對話看得到它。
+func approvalToolNames(values []tools.NativeTool) []string {
+	names := []string{}
+	for _, nativeTool := range values {
+		if definition := nativeTool.Definition(); definition.RequiresPermission && !definition.ReadOnly {
+			names = append(names, definition.Name)
+		}
+	}
+	return append(names, "mcp__*")
+}
+
 // ensurePlanningTools 讓舊版明確 allowlist 升級後仍具備 Harness 計畫控制能力。
 // 空 allowlist 代表全部工具可用，不必轉成只有三個工具的限制清單。
 func ensurePlanningTools(values []string) []string {
@@ -720,16 +790,27 @@ func ensurePlanningTools(values []string) []string {
 	result := append([]string(nil), values...)
 	// plan_loop_interrupt 一併保底：使用者的 allowlist 幾乎不會列到它，
 	// 少了它 LOOP 就沒有煞車，而 LOOP 是使用者自己啟動的。
-	for _, required := range []string{"plan_get", "plan_create", "plan_step_update", "plan_loop_interrupt"} {
+	// 截短註記會要求模型使用 tool_result_read；它只讀同一對話已交給模型的結果，
+	// 不增加任何存取範圍。
+	for _, required := range []string{"plan_get", "plan_create", "plan_step_update", "plan_loop_interrupt", domain.ToolResultReadName} {
 		if !containsString(result, required) {
 			result = append(result, required)
 		}
+	}
+	// 只能查看 shell_exec 啟動的背景命令，允許 shell_exec 的舊設定不必另外列出。
+	if containsString(result, "shell_exec") && !containsString(result, domain.ShellJobToolName) {
+		result = append(result, domain.ShellJobToolName)
 	}
 	return result
 }
 
 func buildProviderValues(config Config, logger *slog.Logger, providerAuth *providerauth.Manager) (map[string]modelrouter.Provider, error) {
 	values := make(map[string]modelrouter.Provider, len(config.Providers))
+	continuationKey, err := loadContinuationKey(config.DataDir)
+	if err != nil {
+		// 沒有金鑰時每次重啟會重新產生範圍，只影響快取與推理延續，不阻擋服務啟動。
+		logger.Warn("provider state key unavailable; reasoning state will not survive a restart", "error", err)
+	}
 	for id, providerConfig := range config.Providers {
 		if !providerConfig.IsEnabled() {
 			continue
@@ -742,6 +823,7 @@ func buildProviderValues(config Config, logger *slog.Logger, providerAuth *provi
 			settings := *providerConfig.OpenAICompatible
 			applyOpenAICompatibleDefaults(&settings)
 			settings.Logger = logger.With("provider_id", id)
+			settings.ContinuationKey = continuationKey
 			if err := configureProviderAuthorization(id, &settings, providerAuth); err != nil {
 				return nil, fmt.Errorf("create provider %q: %w", id, err)
 			}
@@ -757,6 +839,7 @@ func buildProviderValues(config Config, logger *slog.Logger, providerAuth *provi
 			settings := *providerConfig.OpenAICodexResponses
 			applyOpenAICodexResponsesDefaults(&settings)
 			settings.Logger = logger.With("provider_id", id)
+			settings.ContinuationKey = continuationKey
 			if err := configureProviderAuthorization(id, &settings, providerAuth); err != nil {
 				return nil, fmt.Errorf("create provider %q: %w", id, err)
 			}
@@ -1201,6 +1284,10 @@ func (r *Runtime) UpdateProviderSettings(ctx context.Context, input domain.Updat
 			settings.DisableStreaming = provided.DisableStreaming
 			settings.StreamIncludeUsage = provided.StreamIncludeUsage
 			settings.OmitToolChoice = provided.OmitToolChoice
+			settings.DeferToolLoading = provided.DeferToolLoading
+			settings.FastMode = provided.FastMode
+			settings.MessageThreads = provided.MessageThreads
+			settings.WebSearch = provided.WebSearch
 			settings.MaxAttempts = provided.MaxAttempts
 			settings.TimeoutSeconds = provided.TimeoutSeconds
 			settings.ConnectTimeoutSeconds = provided.ConnectTimeoutSeconds
@@ -1284,6 +1371,7 @@ func (r *Runtime) UpdateProviderSettings(ctx context.Context, input domain.Updat
 			}
 		}
 		r.Config = candidate
+		r.startModelLimitDiscovery()
 		r.Application.UpdateModelPrices(candidate.ModelPrices)
 		return nil
 	})
@@ -1319,6 +1407,10 @@ func providerSettingsView(config Config, providerAuth *providerauth.Manager) dom
 				DisableStreaming:             settings.DisableStreaming,
 				StreamIncludeUsage:           settings.StreamIncludeUsage,
 				OmitToolChoice:               settings.OmitToolChoice,
+				DeferToolLoading:             settings.DeferToolLoading,
+				FastMode:                     settings.FastMode,
+				MessageThreads:               settings.MessageThreads,
+				WebSearch:                    settings.WebSearch,
 				MaxAttempts:                  settings.MaxAttempts,
 				TimeoutSeconds:               settings.TimeoutSeconds,
 				ConnectTimeoutSeconds:        settings.ConnectTimeoutSeconds,
@@ -1398,7 +1490,7 @@ func applyOpenAICompatibleDefaults(settings *openaicompat.Config) {
 //
 // 20 萬字約當中文 20 萬 token、英文 5 萬 token：對 262K 視窗仍留有餘裕，
 // 也保住了「token 估算失準時的最後一道防線」這個原始用途。
-const codexMaxHistoryCharacters = 200_000
+const codexMaxHistoryCharacters = harness.CloudMaxHistoryCharacters
 
 func applyOpenAICodexResponsesDefaults(settings *openaicompat.Config) {
 	settings.AuthMode = "oauth"
@@ -1434,7 +1526,7 @@ func (r *Runtime) Diagnostics(ctx context.Context) (any, error) {
 	r.configMu.RLock()
 	config := r.Config
 	r.configMu.RUnlock()
-	runs, err := r.Application.ListRuns(ctx, "")
+	runs, err := r.Application.ListRunStates(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1505,6 +1597,11 @@ func (r *Runtime) Diagnostics(ctx context.Context) (any, error) {
 			ExtendedTools:          config.ExtendedTools,
 			ToolCallMode:           string(harness.NormalizeToolCallMode(config.ToolCallMode)),
 			ToolRetrieval:          config.ToolRetrieval,
+			ProjectDocuments:       config.ProjectDocuments,
+			ImageInput:             config.ImageInput,
+			PDFInput:               config.PDFInput,
+			FileHistory:            config.FileHistory,
+			Subtasks:               config.Subtasks,
 			MemorySpace:            config.MemorySpace,
 			MemoryIsolatedProjects: config.MemoryIsolatedProjects,
 			Context:                config.Context,
@@ -1555,6 +1652,12 @@ func (r *Runtime) Close(ctx context.Context) error {
 	}
 	if r.cleanupEphemeralSessions != nil {
 		if err := r.cleanupEphemeralSessions(ctx); result == nil {
+			result = err
+		}
+	}
+	// Run 已全部收尾，把異動併回 runs.json，讓檔案單獨就是完整紀錄。
+	if runs, ok := r.Runs.(*filestore.RunRepository); ok {
+		if err := runs.Compact(); result == nil {
 			result = err
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,18 +25,27 @@ const (
 )
 
 type Config struct {
-	UseClaude                    bool                                  `json:"use_claude,omitempty"`
-	UseResponses                 bool                                  `json:"use_responses,omitempty"`
-	BaseURL                      string                                `json:"base_url"`
-	APIKey                       string                                `json:"api_key,omitempty"`
-	AuthMode                     string                                `json:"auth_mode,omitempty"`
-	OAuth                        providerauth.Config                   `json:"oauth,omitempty"`
-	Model                        string                                `json:"model"`
-	InstructionRole              string                                `json:"instruction_role,omitempty"`
-	ExtraHeaders                 map[string]string                     `json:"extra_headers,omitempty"`
-	DisableStreaming             bool                                  `json:"disable_streaming,omitempty"`
-	StreamIncludeUsage           bool                                  `json:"stream_include_usage"`
-	OmitToolChoice               bool                                  `json:"omit_tool_choice,omitempty"`
+	UseClaude          bool                `json:"use_claude,omitempty"`
+	UseResponses       bool                `json:"use_responses,omitempty"`
+	BaseURL            string              `json:"base_url"`
+	APIKey             string              `json:"api_key,omitempty"`
+	AuthMode           string              `json:"auth_mode,omitempty"`
+	OAuth              providerauth.Config `json:"oauth,omitempty"`
+	Model              string              `json:"model"`
+	InstructionRole    string              `json:"instruction_role,omitempty"`
+	ExtraHeaders       map[string]string   `json:"extra_headers,omitempty"`
+	DisableStreaming   bool                `json:"disable_streaming,omitempty"`
+	StreamIncludeUsage bool                `json:"stream_include_usage"`
+	OmitToolChoice     bool                `json:"omit_tool_choice,omitempty"`
+	// DeferToolLoading 只適用於 Claude Messages：目錄外的工具以 defer_loading 宣告，
+	// find_tools 的結果改用 tool_reference 載入。相容服務不一定支援，因此預設關閉。
+	DeferToolLoading bool `json:"defer_tool_loading,omitempty"`
+	// FastMode 只適用於 Claude 與 OpenAI 官方端點：以較高的單價換取較快的輸出，見 fast_mode.go。
+	FastMode bool `json:"fast_mode,omitempty"`
+	// MessageThreads 只適用於 Claude 官方端點：上游暫時保留對話，之後只送出新增的訊息，見 claude_thread.go。
+	MessageThreads bool `json:"message_threads,omitempty"`
+	// WebSearch 只適用於 Claude 官方端點：由 Anthropic 執行並另外計費，見 claude_search.go。
+	WebSearch                    bool                                  `json:"web_search,omitempty"`
 	MaxAttempts                  int                                   `json:"max_attempts,omitempty"`
 	TimeoutSeconds               int                                   `json:"timeout_seconds,omitempty"`
 	ConnectTimeoutSeconds        int                                   `json:"connect_timeout_seconds,omitempty"`
@@ -43,6 +53,8 @@ type Config struct {
 	Timeout                      time.Duration                         `json:"-"`
 	Logger                       *slog.Logger                          `json:"-"`
 	TokenSource                  func(context.Context) (string, error) `json:"-"`
+	// ContinuationKey 是安裝專屬的隨機金鑰，用來產生可跨重啟沿用的續接狀態範圍。
+	ContinuationKey []byte `json:"-"`
 
 	// ContextWindow 與 MaxOutputTokens 是這個 Provider 預設模型的限制。
 	// 相容端點無法可靠探測，而用模型名稱字串比對又太脆弱，所以由設定宣告；
@@ -77,31 +89,58 @@ type Diagnostics struct {
 }
 
 type Model struct {
-	useClaude            bool
-	continuationScope    string
-	useResponses         bool
-	endpoint             string
-	apiKey               string
-	authMode             string
-	tokenSource          func(context.Context) (string, error)
-	defaultModel         string
-	instructionRole      string
-	extraHeaders         map[string]string
-	disableStreaming     bool
-	streamIncludeUsage   bool
-	omitToolChoice       bool
-	maxAttempts          int
-	contextWindow        int
-	maxOutputTokens      int
-	maxHistoryCharacters int
-	modelLimits          map[string]ModelLimits
-	limitsMu             sync.RWMutex
-	reportedModelLimits  map[string]ModelLimits
-	logger               *slog.Logger
-	client               *http.Client
-	usageMu              sync.RWMutex
-	usageRefreshMu       sync.Mutex
-	providerUsage        domain.ProviderUsage
+	textToolThinking          map[string][]string // 依模型記錄上游拒絕搭配原生工具的思考程度；由 limitsMu 保護。
+	completionTokenModels     sync.Map            // 此端點已確認接受 max_completion_tokens 的模型。
+	toolReasoningNoneModels   sync.Map            // 此端點中，搭配函式工具時已確認使用 none 的模型。
+	rejectedNoReasoningModels sync.Map            // 此端點已明確拒絕 none 的模型。
+	useClaude                 bool
+	continuationScope         string
+	rejectedContinuations     sync.Map // 上游已拒收的續接狀態摘要。
+	hasRejectedContinuations  atomic.Bool
+	rejectedCachePoints       sync.Map // 此端點已拒收快取點的模型。
+	textOnlyModels            sync.Map // 此端點已拒收圖片的模型與時間。
+	noPDFModels               sync.Map // 模型 → 最近一次拒收 PDF 的時間。
+	rejectedImages            sync.Map // 此端點已拒收的個別圖片與 PDF。
+	chatItems                 itemCache[chatMessage]
+	codexItems                itemCache[codexInputItem]
+	claudeItems               itemCache[claudeMessage]
+	officialOpenAI            bool
+	officialClaude            bool
+	reusesPrefix              bool
+	rejectedThinkingChanges   sync.Map // 此端點已拒收中途切換思考程度的模型。
+	rejectedAddedTools        sync.Map // 此端點已拒收中途新增工具的模型。
+	useResponses              bool
+	endpoint                  string
+	apiKey                    string
+	authMode                  string
+	tokenSource               func(context.Context) (string, error)
+	defaultModel              string
+	instructionRole           string
+	extraHeaders              map[string]string
+	disableStreaming          bool
+	streamIncludeUsage        bool
+	omitToolChoice            bool
+	deferToolLoading          bool
+	rejectedDeferredTools     sync.Map // 此端點已拒收延後載入的模型。
+	fast                      fastMode
+	threads                   claudeThreads
+	webSearch                 bool
+	searchRejected            atomic.Bool // 上游不接受網路搜尋，例如組織停用了這項功能。
+	maxAttempts               int
+	contextWindow             int
+	maxOutputTokens           int
+	maxHistoryCharacters      int
+	modelLimits               map[string]ModelLimits
+	limitsMu                  sync.RWMutex
+	reportedModelLimits       map[string]ModelLimits
+	observedContextLimits     map[string]int
+	localLimitsPending        atomic.Bool // 本機伺服器有模型尚未載入，視窗要再查一次。
+	logger                    *slog.Logger
+	client                    *http.Client
+	lastExchange              atomic.Int64 // 上次通訊結束的實際時間（Unix 秒）。
+	usageMu                   sync.RWMutex
+	usageRefreshMu            sync.Mutex
+	providerUsage             domain.ProviderUsage
 }
 
 func New(config Config) (*Model, error) {
@@ -176,14 +215,17 @@ func New(config Config) (*Model, error) {
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       idleConnectionLimit,
 		TLSHandshakeTimeout:   connectTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 	}
 	useClaude := config.UseClaude
 	return &Model{
 		useClaude:            config.UseClaude,
-		continuationScope:    domain.NewID("provider_state"),
+		continuationScope:    continuationScopeFor(config, authMode, endpoint),
+		officialOpenAI:       isOfficialOpenAI(endpoint),
+		officialClaude:       isOfficialClaude(endpoint),
+		reusesPrefix:         isLocalEndpoint(endpoint),
 		useResponses:         config.UseResponses || authMode == "oauth",
 		endpoint:             endpoint,
 		apiKey:               strings.TrimSpace(config.APIKey),
@@ -195,6 +237,10 @@ func New(config Config) (*Model, error) {
 		disableStreaming:     config.DisableStreaming && authMode != "oauth" && !config.UseResponses,
 		streamIncludeUsage:   config.StreamIncludeUsage,
 		omitToolChoice:       config.OmitToolChoice,
+		deferToolLoading:     config.UseClaude && config.DeferToolLoading,
+		fast:                 fastMode{enabled: config.FastMode && officialAPI(endpoint, config.UseClaude)},
+		webSearch:            config.WebSearch && config.UseClaude && isOfficialClaude(endpoint),
+		threads:              claudeThreads{enabled: config.MessageThreads && config.UseClaude && isOfficialClaude(endpoint)},
 		maxAttempts:          maxAttempts,
 		contextWindow:        config.ContextWindow,
 		maxOutputTokens:      config.MaxOutputTokens,
@@ -285,9 +331,17 @@ func (m *Model) Capabilities(model string) domain.ModelCapabilities {
 		model = m.defaultModel
 	}
 	capabilities := domain.ModelCapabilities{
+		TextPlanningTools:    !m.useClaude && !m.useResponses,
+		DeferredTools:        m.defersToolLoading(model),
+		ThinkingChanges:      m.changesThinking(model),
+		AddedTools:           m.addsTools(model),
 		ContextWindow:        m.contextWindow,
 		MaxOutputTokens:      m.maxOutputTokens,
 		MaxHistoryCharacters: m.maxHistoryCharacters,
+		CloudEndpoint:        m.officialOpenAI || m.officialClaude,
+		ReusesPrefix:         m.reusesPrefix,
+		RejectsImages:        m.rejectsImages(model),
+		RejectsPDFs:          m.rejectsPDFs(model),
 		SupportsTools:        true,
 		Streaming:            m.authMode == "oauth" || !m.disableStreaming,
 	}
@@ -303,14 +357,25 @@ func (m *Model) Capabilities(model string) domain.ModelCapabilities {
 	// 人工設定只在目錄沒有提供對應欄位時作為後備。
 	m.limitsMu.RLock()
 	reported, reportedExists := m.reportedModelLimits[model]
+	observed := m.observedContextLimits[model]
+	capabilities.TextToolThinking = m.textToolThinking[model]
 	m.limitsMu.RUnlock()
 	if reportedExists {
 		if reported.ContextWindow > 0 {
 			capabilities.ContextWindow = reported.ContextWindow
 		}
-		if reported.MaxOutputTokens > 0 {
+		if m.useClaude {
+			// Claude 目錄的 max_tokens 是參數允許的最大值，不是建議值；只用來避免超過上限被拒收。
+			if reported.MaxOutputTokens > 0 {
+				capabilities.MaxOutputTokens = min(capabilities.MaxOutputTokens, reported.MaxOutputTokens)
+			}
+		} else if reported.MaxOutputTokens > 0 {
 			capabilities.MaxOutputTokens = reported.MaxOutputTokens
 		}
+	}
+	if observed > 0 && (capabilities.ContextWindow <= 0 || observed < capabilities.ContextWindow) {
+		capabilities.ContextWindow = observed
+		_, capabilities.LearnedWindow = m.localServer()
 	}
 	return capabilities
 }
@@ -320,7 +385,15 @@ func (m *Model) replaceReportedModelLimits(values map[string]ModelLimits) {
 		return
 	}
 	m.limitsMu.Lock()
-	m.reportedModelLimits = cloneModelLimits(values)
+	updated := cloneModelLimits(values)
+	for model, limits := range updated {
+		previous := m.reportedModelLimits[model].ContextWindow
+		if previous > 0 && limits.ContextWindow > previous {
+			// 同一模型的目錄容量已擴大，舊部署的拒收上限不再適用。
+			delete(m.observedContextLimits, model)
+		}
+	}
+	m.reportedModelLimits = updated
 	m.limitsMu.Unlock()
 }
 
@@ -361,4 +434,19 @@ func cloneStringMap(input map[string]string) map[string]string {
 		result[strings.TrimSpace(key)] = value
 	}
 	return result
+}
+
+// 實際拒收容量只存於目前 Provider 實例，重建設定後重新探測。
+func (m *Model) observeContextLimit(model string, limit int) {
+	if limit <= 0 {
+		return
+	}
+	m.limitsMu.Lock()
+	defer m.limitsMu.Unlock()
+	if m.observedContextLimits == nil {
+		m.observedContextLimits = make(map[string]int)
+	}
+	if old := m.observedContextLimits[model]; old == 0 || limit < old {
+		m.observedContextLimits[model] = limit
+	}
 }

@@ -2,11 +2,14 @@ package application
 
 import (
 	"AgenticService/src/domain"
+	"AgenticService/src/ports"
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -254,7 +257,7 @@ type RunControlSummary struct {
 }
 
 func (s *Service) CancelAllRuns(ctx context.Context) (RunControlSummary, error) {
-	values, err := s.runs.List(ctx, "")
+	values, err := s.ListRunStates(ctx, "")
 	if err != nil {
 		return RunControlSummary{}, err
 	}
@@ -274,7 +277,7 @@ func (s *Service) CancelAllRuns(ctx context.Context) (RunControlSummary, error) 
 }
 
 func (s *Service) PermissionCenter(ctx context.Context) (domain.PermissionCenter, error) {
-	values, err := s.runs.List(ctx, "")
+	values, err := s.ListRunStates(ctx, "")
 	if err != nil {
 		return domain.PermissionCenter{}, err
 	}
@@ -288,11 +291,11 @@ func (s *Service) PermissionCenter(ctx context.Context) (domain.PermissionCenter
 }
 
 func (s *Service) latestRunSequence(ctx context.Context, runID string) int64 {
-	values, err := s.events.List(ctx, runID, 0)
-	if err != nil || len(values) == 0 {
+	last, err := s.lastRunEvent(ctx, runID)
+	if err != nil {
 		return 0
 	}
-	return values[len(values)-1].Sequence
+	return last.Sequence
 }
 
 // GlobalSearch 在後端統一掃描可搜尋的正式資料來源，前端只會收到短摘要。
@@ -309,11 +312,16 @@ func (s *Service) GlobalSearch(ctx context.Context, query string, limit int) ([]
 	}
 	needle := strings.ToLower(query)
 	results := make([]domain.SearchResult, 0, limit)
+	full := func() bool { return len(results) >= limit }
 	add := func(kind, id, title, text, workspaceID, projectID, sessionID string, createdAt time.Time) {
-		if len(results) >= limit || !strings.Contains(strings.ToLower(text), needle) {
+		if full() {
 			return
 		}
-		results = append(results, domain.SearchResult{Kind: kind, ID: id, Title: title, Snippet: searchSnippet(text, query), WorkspaceID: workspaceID, ProjectID: projectID, SessionID: sessionID, CreatedAt: createdAt})
+		snippet, found := searchSnippet(text, needle)
+		if !found {
+			return
+		}
+		results = append(results, domain.SearchResult{Kind: kind, ID: id, Title: title, Snippet: snippet, WorkspaceID: workspaceID, ProjectID: projectID, SessionID: sessionID, CreatedAt: createdAt})
 	}
 	workspaces, err := s.workspaces.List(ctx)
 	if err != nil {
@@ -334,14 +342,28 @@ func (s *Service) GlobalSearch(ctx context.Context, query string, limit int) ([]
 		if listErr != nil {
 			return nil, listErr
 		}
+		engine, engineErr := s.registry.Get(agent.ID)
+		if engineErr != nil {
+			return nil, engineErr
+		}
 		for _, session := range sessions {
-			add("session", session.ID, session.Title, session.Title, session.WorkspaceID, session.ProjectID, session.ID, session.CreatedAt)
-			messages, messageErr := s.ListMessages(ctx, session.ID)
-			if messageErr != nil {
-				return nil, messageErr
+			if full() {
+				break // 結果已滿，不必再讀取其餘對話。
 			}
-			for _, message := range messages {
-				add("message", message.ID, session.Title, message.Content+" "+message.Reasoning, session.WorkspaceID, session.ProjectID, session.ID, message.CreatedAt)
+			add("session", session.ID, session.Title, session.Title, session.WorkspaceID, session.ProjectID, session.ID, session.CreatedAt)
+			// 逐筆讀取；一定不含搜尋文字的訊息由儲存層略過，不必解碼。
+			if messageErr := ports.VisitMessages(ctx, engine, session.ID, needle, func(message domain.Message) error {
+				text := message.Content
+				if message.Reasoning != "" {
+					text += " " + message.Reasoning
+				}
+				add("message", message.ID, session.Title, text, session.WorkspaceID, session.ProjectID, session.ID, message.CreatedAt)
+				if full() {
+					return errSearchFull
+				}
+				return nil
+			}); messageErr != nil && !errors.Is(messageErr, errSearchFull) {
+				return nil, messageErr
 			}
 			plans, planErr := s.plans.List(ctx, session.ID)
 			if planErr != nil {
@@ -369,29 +391,36 @@ func (s *Service) GlobalSearch(ctx context.Context, query string, limit int) ([]
 	return results, nil
 }
 
-func searchSnippet(text, query string) string {
-	runes, needle := []rune(text), []rune(strings.ToLower(query))
-	lower := []rune(strings.ToLower(text))
-	index := 0
-	for i := range lower {
-		if len(needle) <= len(lower)-i && string(lower[i:i+len(needle)]) == string(needle) {
-			index = i
+// errSearchFull 讓走訪在結果已滿時停止。
+var errSearchFull = errors.New("search results are full")
+
+// searchSnippet 回傳 text 中第一處符合位置前後的摘要；needle 必須已是小寫。
+func searchSnippet(text, needle string) (string, bool) {
+	lower := strings.ToLower(text)
+	at := strings.Index(lower, needle)
+	if at < 0 {
+		return "", false
+	}
+	// 轉小寫可能改變位元組長度，但不會改變字數，因此以字數換算位置。
+	index := utf8.RuneCountInString(lower[:at])
+	first, last := index-80, index+utf8.RuneCountInString(needle)+160
+	start, end, count := 0, len(text), 0
+	for offset := range text {
+		if count == first {
+			start = offset
+		}
+		if count == last {
+			end = offset
 			break
 		}
-	}
-	start, end := index-80, index+len(needle)+160
-	if start < 0 {
-		start = 0
-	}
-	if end > len(runes) {
-		end = len(runes)
+		count++
 	}
 	prefix, suffix := "", ""
 	if start > 0 {
 		prefix = "…"
 	}
-	if end < len(runes) {
+	if end < len(text) {
 		suffix = "…"
 	}
-	return prefix + strings.TrimSpace(string(runes[start:end])) + suffix
+	return prefix + strings.TrimSpace(strings.ToValidUTF8(text[start:end], "\uFFFD")) + suffix, true
 }

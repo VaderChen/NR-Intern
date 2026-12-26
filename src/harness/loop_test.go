@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,11 +130,11 @@ func TestRunSkipsIdenticalRepeatedSideEffectAndFinalizes(t *testing.T) {
 		t.Fatalf("requests = %d, want 3", len(model.requests))
 	}
 	finalRequest := model.requests[2]
-	if names := strings.Join(availableToolNamesSorted(finalRequest.Tools), ","); names != "file_read" || !strings.Contains(finalRequest.PhasePrompt, "停止新的副作用操作") {
+	if names := strings.Join(availableToolNamesSorted(finalRequest.Tools), ","); names != "file_read" || !strings.Contains(steeringText(finalRequest), "停止新的副作用操作") {
 		t.Fatalf("重複操作只能停止副作用，仍須保留唯讀查證：tools=%s", names)
 	}
-	if !strings.Contains(finalRequest.PhasePrompt, "已確認的工具執行事實") || !strings.Contains(finalRequest.PhasePrompt, "file_edit → story.md：ok") {
-		t.Fatalf("finalization lost confirmed mutation facts: %q", finalRequest.PhasePrompt)
+	if !strings.Contains(steeringText(finalRequest), "已確認的工具執行事實") || !strings.Contains(steeringText(finalRequest), "file_edit → story.md：ok") {
+		t.Fatalf("finalization lost confirmed mutation facts: %q", steeringText(finalRequest))
 	}
 }
 
@@ -172,7 +173,7 @@ func TestRunAllowsDistinctSuccessfulEditsToSameResource(t *testing.T) {
 		t.Fatalf("result = %q", result.Message.Content)
 	}
 	finalRequest := model.requests[len(model.requests)-1]
-	if len(finalRequest.Tools) == 0 || strings.Contains(finalRequest.PhasePrompt, "重複操作防護") {
+	if len(finalRequest.Tools) == 0 || strings.Contains(steeringText(finalRequest), "重複操作防護") {
 		t.Fatalf("distinct edits were incorrectly forced into finalization: %+v", finalRequest)
 	}
 }
@@ -212,7 +213,7 @@ func TestRunAllowsDistinctSuccessfulWritesToSameResource(t *testing.T) {
 		t.Fatalf("result = %q", result.Message.Content)
 	}
 	finalRequest := model.requests[len(model.requests)-1]
-	if !definitionNamed(finalRequest.Tools, "file_write") || strings.Contains(finalRequest.PhasePrompt, "停止新的副作用操作") {
+	if !definitionNamed(finalRequest.Tools, "file_write") || strings.Contains(steeringText(finalRequest), "停止新的副作用操作") {
 		t.Fatalf("不同內容的成功修改不可被停止：%+v", finalRequest)
 	}
 }
@@ -404,11 +405,65 @@ func TestRunUnlocksBuiltinToolsAfterShellExecutionFailure(t *testing.T) {
 	if secondNames != "directory_list,file_read,file_write,shell_exec" {
 		t.Fatalf("second request tools = %s, want full catalog", secondNames)
 	}
-	if !strings.Contains(model.requests[1].PhasePrompt, "內建工具備援階段") {
-		t.Fatalf("fallback phase prompt missing: %s", model.requests[1].PhasePrompt)
+	// 備援狀態以註記附加，固定指示不變，先前的歷史才能重用快取。
+	if model.requests[1].PhasePrompt != model.requests[0].PhasePrompt {
+		t.Fatal("Shell 失敗改變了固定指示")
+	}
+	if !strings.Contains(steeringText(model.requests[1]), "## 內建工具備援") || strings.Contains(steeringText(model.requests[0]), "## 內建工具備援") {
+		t.Fatalf("備援註記不正確：%+v", model.requests[1].History)
 	}
 	if !hasEngineEvent(events, "tools.fallback_enabled") {
 		t.Fatal("tools.fallback_enabled event was not emitted")
+	}
+}
+
+// 備援公開的工具在同一個對話內繼續公開；收回會讓下一個 Run 的整段歷史無法重用快取。
+func TestFallbackToolsStayListedInTheNextRun(t *testing.T) {
+	sessions := newMemorySessions(testSession())
+	model := &scriptedModel{responses: []domain.ModelResponse{
+		{ToolCalls: []domain.ToolCall{{ID: "call_shell", Name: "shell_exec", Arguments: map[string]any{"command": "exit 3"}}}},
+		{Content: "已說明失敗原因。"},
+		{Content: "第二個問題的回覆。"},
+		{Content: "另一個對話的回覆。"},
+	}}
+	tools := &fakeTools{
+		definitions: []domain.ToolDefinition{
+			{Name: "file_read", Description: "讀取檔案", ReadOnly: true},
+			{Name: "directory_create", Description: "建立目錄"},
+			{Name: "shell_exec", Description: "執行主機命令"},
+		},
+		execute: func(_ context.Context, _ domain.Session, call domain.ToolCall) (domain.ToolExecution, error) {
+			return domain.ToolExecution{ToolCallID: call.ID, ToolName: call.Name, Content: "exit 3", IsError: true, Details: map[string]any{"exit_code": 3}}, nil
+		},
+	}
+	runner := newTestRunner(sessions, model, tools)
+	run := func(session domain.Session, text string) {
+		t.Helper()
+		if _, err := runner.Run(context.Background(), Input{Session: session, UserInput: text}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(testSession(), "執行指令")
+	run(testSession(), "下一個問題")
+	other := testSession()
+	other.ID = "session-other"
+	sessions.session = other
+	run(other, "另一個對話")
+
+	names := func(index int) string {
+		return strings.Join(availableToolNamesSorted(model.requests[index].Tools), ",")
+	}
+	if names(0) != "file_read,shell_exec" || names(1) != "directory_create,file_read,shell_exec" {
+		t.Fatalf("第一個 Run 的工具 = %s → %s", names(0), names(1))
+	}
+	if names(2) != names(1) || model.requests[2].PhasePrompt != model.requests[1].PhasePrompt {
+		t.Fatalf("下一個 Run 改變了提示開頭：%s", names(2))
+	}
+	if !strings.Contains(steeringText(model.requests[2]), "較早註記中的「內建工具備援」屬於先前的工作") {
+		t.Fatal("上一個 Run 的備援說明沒有標為已結束")
+	}
+	if names(3) != names(0) {
+		t.Fatalf("備援狀態外洩到另一個對話：%s", names(3))
 	}
 }
 
@@ -687,7 +742,7 @@ func TestRunInstructionModeRepairsMalformedToolDecision(t *testing.T) {
 	if result.Message.Content != "已修正工具格式並完成目錄分析。" {
 		t.Fatalf("answer = %q", result.Message.Content)
 	}
-	if len(model.requests) != 3 || !strings.Contains(model.requests[1].ContextPrompt, "tool_protocol_repair") {
+	if len(model.requests) != 3 || !strings.Contains(steeringText(model.requests[1]), "tool_protocol_repair") {
 		t.Fatalf("protocol repair was not sent to the model: %+v", model.requests)
 	}
 	messages, err := sessions.ListMessages(context.Background(), testSession().ID)
@@ -948,6 +1003,11 @@ func TestRunCompactsContextAndContinuesWithoutSafetyPause(t *testing.T) {
 	if len(model.requests) < 2 || model.requests[1].UserPrompt != "請繼續目前工作" {
 		t.Fatalf("latest user prompt was lost during prompt fitting: %+v", model.requests)
 	}
+	// 回合標記平常與模型請求一起寫入；壓縮之前必須先寫，紀錄才會依實際順序排列。
+	types := sessions.types()
+	if started, compacted := slices.Index(types, domain.SessionEntryTurnStarted), slices.Index(types, domain.SessionEntryCompaction); started < 0 || compacted < started {
+		t.Fatalf("壓縮紀錄排在回合開始之前：%v", types)
+	}
 }
 
 func TestRunBudgetMaxTokensStopsBeforeExecutingNewSideEffects(t *testing.T) {
@@ -1007,10 +1067,10 @@ func TestRunBudgetMaxToolCallsExecutesOnlyAllowedPrefix(t *testing.T) {
 func TestRunBudgetWallClockCancelsRunAsCompletedBudgetTermination(t *testing.T) {
 	sessions := newMemorySessions(testSession())
 	model := &scriptedModel{responses: []domain.ModelResponse{{Content: "太晚才回來"}}, onStream: func(int) {
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}}
 	runner := newTestRunner(sessions, model, &fakeTools{})
-	runner.Budget.MaxWallClock = time.Millisecond
+	runner.Budget.MaxWallClock = 100 * time.Millisecond // 要足夠完成準備，在模型回應期間才用完。
 
 	result, err := runner.Run(context.Background(), Input{Session: testSession(), UserInput: "限時工作"}, nil)
 	if err != nil {

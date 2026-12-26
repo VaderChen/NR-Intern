@@ -480,6 +480,56 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/MCPTestResultEnvelope" }
         default: { $ref: "#/components/responses/Problem" }
+  /api/v1/mcp/prompts:
+    get:
+      summary: 列出 MCP Server 提供的提示範本
+      description: 只列出已啟用且連線正常的 Server。範本由使用者選用，不會提供給模型。
+      responses:
+        "200":
+          description: 提示範本
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/MCPPrompt" }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/mcp/{mcp_id}/prompts/get:
+    post:
+      summary: 以參數取得提示範本的文字
+      description: 只回傳文字，不建立訊息也不啟動 Run。
+      parameters:
+        - name: mcp_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                arguments:
+                  type: object
+                  additionalProperties: { type: string }
+      responses:
+        "200":
+          description: 範本內容
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      text: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
   /api/v1/admin/reverse-proxy:
     get:
       summary: 取得 NetPass 反向代理設定與執行狀態
@@ -981,6 +1031,57 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/JSONData" }
         default: { $ref: "#/components/responses/Problem" }
+  /api/v1/sessions/{session_id}/fork:
+    parameters:
+      - $ref: "#/components/parameters/SessionID"
+    post:
+      summary: 從某則訊息建立對話分支
+      description: >-
+        建立包含先前內容的新 Session，原本的 Session 不受影響。對話專屬資料夾的檔案一併複製；計畫、還原檔案的備份、
+        用量、釘選與永久核准不複製。訊息不存在或已撤回時回傳 404，有排隊或執行中的 Run 時回傳 409。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                message_id: { type: string, description: 分支包含這則訊息所在的整個 Run 與更早的內容；省略時複製整段對話。 }
+                title: { type: string, description: 省略時在原標題後加上編號。 }
+      responses:
+        "201": { $ref: "#/components/responses/JSONData" }
+        default: { $ref: "#/components/responses/Problem" }
+  /api/v1/sessions/{session_id}/runs/{run_id}/file-restore:
+    parameters:
+      - $ref: "#/components/parameters/SessionID"
+      - name: run_id
+        in: path
+        required: true
+        description: Run ID；取消還原時為先前還原回傳的 restore_id。
+        schema: { type: string }
+    get:
+      summary: 預覽還原檔案
+      description: 列出把檔案還原到這個 Run 之前會改動的檔案，不寫入任何內容；沒有可還原的檔案時回傳 404。
+      responses:
+        "200": { $ref: "#/components/responses/FileRestore" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      summary: 把檔案還原到這個 Run 之前
+      description: >-
+        範圍是這個 Run 起由內建檔案與文件工具寫入的檔案，包含之後各個 Run；命令與 MCP 工具修改的檔案不在範圍內。
+        目前的內容會先保存，可用回傳的 restore_id 取消。有排隊或執行中的 Run 時回傳 409。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                include_changed: { type: boolean, default: false, description: 是否連同工具寫入之後又被改過的檔案一起還原。 }
+      responses:
+        "200": { $ref: "#/components/responses/FileRestore" }
+        default: { $ref: "#/components/responses/Problem" }
   /api/v1/sessions/{session_id}/plan:
     parameters:
       - $ref: "#/components/parameters/SessionID"
@@ -1101,6 +1202,10 @@ paths:
       - name: limit
         in: query
         schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+      - name: view
+        in: query
+        description: conversation 只回傳顯示對話所需的內容，省略工具結果全文；一頁的 items 可能少於 limit 或為空，請以 has_more 判斷是否繼續。
+        schema: { type: string, enum: [conversation] }
     get:
       summary: 分頁取得完整 Session 稽核 entries
       description: 依 after_sequence 與 limit 在儲存層定位讀取，回應含 next_after_sequence 與 has_more。位置索引只存在記憶體；讀取來源為 transcript，不受 Run 事件檔保留期限影響。
@@ -1487,6 +1592,14 @@ components:
       schema: { type: integer, format: int64, minimum: 0 }
       description: 最後完整處理的 Run event sequence。
   responses:
+    FileRestore:
+      description: 各檔案的還原狀態
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: "#/components/schemas/FileRestore" }
     JSONData:
       description: JSON data envelope
       content:
@@ -1844,6 +1957,11 @@ components:
         extended_tools: { type: boolean, description: 預設 false。精簡集合已含文件檢視、讀取、建立與轉換；編輯、SSH、記憶等工具需擴充集合，仍受 allowlist 限制。工具檢索另由 tool_retrieval 控制。 }
         tool_call_mode: { type: string, enum: [native, instruction], description: native 使用 Provider 的 tool_calls 欄位；Provider 不支援時才用 instruction。 }
         tool_retrieval: { type: boolean, description: 預設 true。工具目錄先經檢索，只有與本次需求相關的工具進入提示（內建工具與 MCP 工具都適用）；其餘工具仍可由模型以 find_tools 取回後直接呼叫。關閉後整份目錄會進入每一次請求。 }
+        project_documents: { type: boolean, default: true, description: Project 目錄根層的 AGENTS.md（沒有時採用 CLAUDE.md）隨對話提供給模型，並列出 .agents/skills 與 .claude/skills 中各技能的位置與描述。檔案沒變時不重送。 }
+        image_input: { type: boolean, default: true, description: 使用者附加的圖片與工具讀到的圖片會縮小後送給模型。模型不接受圖片時自動改以文字說明。 }
+        pdf_input: { type: boolean, default: false, description: 使用者附加的 PDF 與沒有文字層的頁面直接送給模型檢視；一次請求最多 100 頁、12 MB，超過時先省略較早的檔案。每頁約 1,500～4,500 token，之後每一步都會重新送出。模型不接受 PDF 時自動改以文字說明。 }
+        file_history: { type: boolean, default: true, description: 內建檔案與文件工具改動檔案之前先保存原本的內容，供使用者還原。關閉後仍可還原先前保存的檔案。 }
+        subtasks: { type: boolean, default: false, description: 提供 subtask_run，讓模型把大量查閱交給獨立的唯讀子任務，只取回結論。子任務另外呼叫模型，用量計入同一個 Run。 }
         memory_space: { type: boolean, default: false, description: 實驗性功能。Agent 記憶工具套用種類／憑證樣式檢查及近似去重，預設 scope 優先 Project、其次 Workspace，明確 memory_scope 優先（記憶體隔離 Session 除外，一律使用專案專屬 scope 且記憶不落地）。自動召回預設最多 6 筆與 1200 UTF-8 bytes 注入預算及綜合排序門檻；scope 超量時軟性淘汰。仍受既有 memory 設定限制，手動記憶 API 不套用此策略。切換不搬移既有資料，30 天失效記憶清理則獨立執行。 }
         memory_isolated_projects: { type: boolean, default: true, description: 是否允許新建記憶體隔離專案。關閉只擋新建；既有隔離專案的 RAM disk、對話與關閉時清理都照常運作，避免一次誤關讓使用者現有專案失效。可在缺少 RAM disk 支援的環境（Windows 需 ImDisk）整個關閉。 }
     HTTPFetchSettings:
@@ -1853,6 +1971,22 @@ components:
       properties:
         enabled: { type: boolean, description: 關閉時工具不會出現在模型的工具清單，執行請求也會被拒絕。 }
         allow_private_networks: { type: boolean, description: 預設 true；開啟時允許連線到 localhost、loopback、私有網段、link-local 與 CGNAT 位址，關閉時拒絕上述位址。 }
+    FileRestore:
+      type: object
+      required: [run_id, files]
+      properties:
+        run_id: { type: string }
+        restore_id: { type: string, description: 只在實際還原時提供；以它作為 run_id 再還原一次即可取消。 }
+        files:
+          type: array
+          items:
+            type: object
+            required: [path, action, state]
+            properties:
+              path: { type: string, description: 絕對路徑。 }
+              action: { type: string, enum: [restore, delete], description: 寫回先前的內容，或移除當時新建的檔案。 }
+              state: { type: string, enum: [ready, changed, unchanged, unavailable, done, failed], description: changed 代表之後又被改過，需要 include_changed；unavailable 代表沒有保存內容或已不在目前的工作目錄。 }
+              reason: { type: string }
     UpdateServiceSettingsInput:
       type: object
       required: [service_name]
@@ -1868,6 +2002,11 @@ components:
         extended_tools: { type: boolean, description: 省略時保留目前設定。 }
         tool_call_mode: { type: string, enum: [native, instruction], description: 省略時保留目前設定。 }
         tool_retrieval: { type: boolean, description: 省略時保留目前設定。 }
+        project_documents: { type: boolean, description: 省略時保留目前設定；從下一個 Run 起生效。 }
+        image_input: { type: boolean, description: 省略時保留目前設定；從下一個 Run 起生效。 }
+        pdf_input: { type: boolean, description: 省略時保留目前設定；從下一個 Run 起生效。 }
+        file_history: { type: boolean, description: 省略時保留目前設定；切換立即生效。 }
+        subtasks: { type: boolean, description: 省略時保留目前設定；從下一個 Run 起生效。 }
         memory_space: { type: boolean, description: 省略時保留目前設定；切換立即生效，不必重啟後端。 }
         memory_isolated_projects: { type: boolean, description: 省略時保留目前設定；切換立即生效，不必重啟後端。關閉後建立隔離專案會得到 409。 }
     ProviderSettings:
@@ -1941,6 +2080,25 @@ components:
       properties:
         name: { type: string }
         display_name: { type: string }
+    MCPPrompt:
+      type: object
+      required: [server_id, server_name, name]
+      properties:
+        server_id: { type: string }
+        server_name: { type: string }
+        name: { type: string }
+        title: { type: string }
+        description: { type: string }
+        arguments:
+          type: array
+          items:
+            type: object
+            required: [name, required]
+            properties:
+              name: { type: string }
+              title: { type: string }
+              description: { type: string }
+              required: { type: boolean }
     MCPTestResult:
       type: object
       required: [id, ok, status, tool_count]
@@ -2010,6 +2168,10 @@ components:
         disable_streaming: { type: boolean }
         stream_include_usage: { type: boolean }
         omit_tool_choice: { type: boolean }
+        defer_tool_loading: { type: boolean, default: false, description: "只適用於 use_claude。工具數量超過檢索門檻時，目錄以外的工具以 defer_loading 宣告，find_tools 的結果改以 tool_reference 載入，提示開頭不會因新工具改變。上游必須支援（Claude 4.5 以後）；context window 未知或偏小時不採用。" }
+        fast_mode: { type: boolean, default: false, description: "以較高的單價加快模型輸出。只對 Claude 與 OpenAI 官方端點生效，分別送出 speed: fast 與 service_tier: priority；模型不支援時改用一般速度，Claude 的快速模式額度或容量不足時暫停使用至少 10 分鐘。" }
+        message_threads: { type: boolean, default: false, description: "只對 Claude 官方端點生效。上游在記憶體中暫存對話（最後一次使用後最多一小時），之後每一步只送出新增的訊息；計價與提示快取不變。不符合零資料保留（ZDR）與 HIPAA 的適用條件。" }
+        web_search: { type: boolean, default: false, description: "只對 Claude 官方端點生效。由 Anthropic 執行網路搜尋並附上來源，每一次搜尋另外計費；一個回合最多五次。組織停用搜尋時改送沒有搜尋的請求。" }
         max_attempts: { type: integer, minimum: 1, maximum: 3 }
         timeout_seconds: { type: integer, minimum: 1 }
         connect_timeout_seconds: { type: integer, minimum: 1 }
@@ -2036,21 +2198,34 @@ components:
         input_tokens: { type: integer, minimum: 0 }
         output_tokens: { type: integer, minimum: 0 }
         total_tokens: { type: integer, minimum: 0 }
+        cache_read_tokens: { type: integer, minimum: 0, description: 由上游提示快取供應的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        cache_write_tokens: { type: integer, minimum: 0, description: 本次寫入上游提示快取的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        web_searches: { type: integer, minimum: 0, description: 上游執行並另外計費的網路搜尋次數；沒有搜尋時省略。 }
+        fast: { type: boolean, description: 上游回報以快速模式執行；一般速度時省略。 }
+        request_tokens: { type: integer, minimum: 0, description: 請求本身的輸入量，只在上游執行網路搜尋時才有；此時 input_tokens 是多次推論的合計，不代表上下文長度。 }
     ModelPrice:
       type: object
       required: [input_per_million, output_per_million]
       properties:
         input_per_million: { type: number, minimum: 0, description: 每百萬輸入 token 的美元價格。 }
         output_per_million: { type: number, minimum: 0, description: 每百萬輸出 token 的美元價格。 }
+        cache_read_per_million: { type: number, minimum: 0, description: 每百萬快取讀取 token 的美元價格；未設定時以一般輸入單價計算。 }
+        cache_write_per_million: { type: number, minimum: 0, description: 每百萬快取寫入 token 的美元價格；未設定時以一般輸入單價計算。 }
+        fast_multiplier: { type: number, minimum: 0, description: 快速模式相對於上述單價的倍率；未設定時不估算快速模式的成本。 }
+        web_search_per_thousand: { type: number, minimum: 0, description: 每一千次網路搜尋的美元價格；未設定時不估算用過搜尋的成本。 }
         currency: { type: string, enum: [USD], default: USD }
     RunUsage:
       type: object
       properties:
         provider_id: { type: string }
         model: { type: string }
+        fast: { type: boolean, description: 這份明細由上游以快速模式執行；同一個模型的兩種速度分開列出，一般速度時省略。 }
         input_tokens: { type: integer, minimum: 0 }
         output_tokens: { type: integer, minimum: 0 }
         total_tokens: { type: integer, minimum: 0 }
+        cache_read_tokens: { type: integer, minimum: 0, description: 由上游提示快取供應的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        cache_write_tokens: { type: integer, minimum: 0, description: 本次寫入上游提示快取的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        web_searches: { type: integer, minimum: 0, description: 上游執行並另外計費的網路搜尋次數；沒有搜尋時省略。 }
         estimated_cost_usd: { type: number, minimum: 0, description: 未設定價格時省略。 }
         currency: { type: string, enum: [USD] }
         by_model:
@@ -2068,6 +2243,9 @@ components:
         input_tokens: { type: integer, minimum: 0 }
         output_tokens: { type: integer, minimum: 0 }
         total_tokens: { type: integer, minimum: 0 }
+        cache_read_tokens: { type: integer, minimum: 0, description: 由上游提示快取供應的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        cache_write_tokens: { type: integer, minimum: 0, description: 本次寫入上游提示快取的輸入 token；已包含在 input_tokens 內。未回報時省略。 }
+        web_searches: { type: integer, minimum: 0, description: 上游執行並另外計費的網路搜尋次數；沒有搜尋時省略。 }
         estimated_cost_usd: { type: number, minimum: 0, description: 所有有用量的 Run 都有價格時才提供。 }
         currency: { type: string, enum: [USD] }
         by_model:
@@ -2350,6 +2528,18 @@ components:
             output_tokens: { type: integer }
             total_tokens: { type: integer }
         metadata: { type: object, additionalProperties: true }
+        images:
+          type: array
+          description: 隨這則訊息送給模型的圖片；內容保存在對話私有目錄，不由 API 提供。
+          items:
+            type: object
+            required: [id, media_type, width, height, size]
+            properties:
+              id: { type: string }
+              media_type: { type: string, enum: [image/png, image/jpeg] }
+              width: { type: integer }
+              height: { type: integer }
+              size: { type: integer }
         created_at: { type: string, format: date-time }
     RunCompletion:
       type: object
@@ -2369,6 +2559,13 @@ components:
               tool_call_id: { type: string }
               tool_name: { type: string }
               summary: { type: string }
+        finish_check:
+          type: object
+          description: 結束前的檢查程式（before_finish）最後一次的判定；沒有執行檢查時省略。
+          required: [status, objections]
+          properties:
+            status: { type: string, enum: [passed, failed, unavailable] }
+            objections: { type: integer, description: 檢查不合格的次數 }
     RunBudgetExceeded:
       type: object
       required: [resource, limit, observed, usage]

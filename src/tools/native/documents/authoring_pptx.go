@@ -35,7 +35,7 @@ func createPPTX(ctx context.Context, request documentCreateRequest) (authoredDoc
 	entries["ppt/presentation.xml"] = pptxPresentation(len(request.Slides))
 	entries["ppt/_rels/presentation.xml.rels"] = pptxPresentationRelationships(len(request.Slides))
 	entries["[Content_Types].xml"] = pptxContentTypes(len(request.Slides))
-	data, err := buildOpenXMLPackage(ctx, entries)
+	data, err := buildOpenXMLPackage(ctx, entries, nil)
 	if err != nil {
 		return authoredDocument{}, err
 	}

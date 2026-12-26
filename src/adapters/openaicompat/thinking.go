@@ -101,6 +101,9 @@ func channelSegment(segment string, current bool) (rest string, thinking bool) {
 // 區段拆出。除了標準 <think>...</think>，也支援聊天模板已吃掉開頭標籤、
 // 只留下「思考內容</think>正式回答」的格式。
 func splitTaggedThinking(value string) (content, reasoning string, found bool) {
+	if strings.IndexByte(value, '<') < 0 { // 標記都以 < 開頭；沒有時不必為整段文字準備比對用的記憶體
+		return strings.TrimSpace(value), "", false
+	}
 	matches := thinkTagPattern.FindAllStringIndex(value, -1)
 	if len(matches) == 0 {
 		return strings.TrimSpace(value), "", false
@@ -197,7 +200,10 @@ func (stream *taggedThinkingStream) Push(value string, final bool) []thinkingFra
 			data = rest
 			continue
 		}
-		match := thinkTagPattern.FindStringIndex(data)
+		var match []int
+		if strings.IndexByte(data, '<') >= 0 { // 標記都以 < 開頭，絕大多數片段不必比對
+			match = thinkTagPattern.FindStringIndex(data)
+		}
 		if match == nil {
 			emitLength := len(data)
 			if !final {

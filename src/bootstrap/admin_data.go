@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"AgenticService/src/adapters/filestore"
 	"AgenticService/src/domain"
 	"archive/zip"
 	"bytes"
@@ -20,7 +21,21 @@ var backupDirectories = []string{
 }
 
 var backupExcludedFiles = []string{
-	"providers.json", "provider-oauth-tokens.json", "mcp-servers.json", "netpass.json",
+	"providers.json", "provider-oauth-tokens.json", "mcp-servers.json", "netpass.json", continuationKeyFilename,
+	"sessions/*/" + filestore.FileHistoryDirectory, "sessions/*/" + filestore.PromptStateFile,
+}
+
+// isFileHistory 判斷是否為供還原用的檔案內容。它們最多可達每個對話 256 MiB，會使備份超過總量上限而整份失敗；
+// 使用者的原始檔案也不在備份內，換到其他資料目錄後沒有可以還原的對象。
+func isFileHistory(rel string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return len(parts) == 3 && parts[0] == "sessions" && parts[2] == filestore.FileHistoryDirectory
+}
+
+// isPromptState 判斷是否為提示快取的狀態。它只對剛結束的對話有用，還原時早已過期。
+func isPromptState(rel string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return len(parts) == 3 && parts[0] == "sessions" && strings.TrimSuffix(parts[2], ".tmp") == filestore.PromptStateFile
 }
 
 const maxRestoreExpandedBytes uint64 = 512 * 1024 * 1024
@@ -105,6 +120,12 @@ func (r *Runtime) Backup(ctx context.Context) ([]byte, error) {
 			rel, err := filepath.Rel(dataDir, path)
 			if err != nil {
 				return err
+			}
+			if entry.IsDir() && isFileHistory(rel) {
+				return filepath.SkipDir
+			}
+			if !entry.IsDir() && isPromptState(rel) {
+				return nil
 			}
 			nameInArchive := filepath.ToSlash(rel)
 			info, err := entry.Info()

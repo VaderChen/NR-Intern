@@ -165,3 +165,41 @@ func TestStreamNeverReplaysObservableDeltaSmoke(t *testing.T) {
 		}
 	}
 }
+
+func TestChatErrorCodeFormsSmoke(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, code string
+		retry              bool
+		window             int
+	}{
+		{"數字容量錯誤", `"code":400`, "400", false, 8192},
+		{"數字過載", `"code":503`, "503", true, 0},
+		{"額度用盡", `"code":429,"type":"insufficient_quota"`, "429", false, 0},
+		{"字串", `"code":"rate_limit_exceeded"`, "rate_limit_exceeded", true, 0},
+		{"缺少錯誤碼", `"type":"invalid_request_error"`, "invalid_request_error", false, 0},
+		{"空值", `"code":null,"type":"server_error"`, "server_error", true, 0},
+		{"大整數", `"code":9007199254740993`, "9007199254740993", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := "upstream failed"
+			if tc.window > 0 {
+				message = "request exceeds the available context size (8192 tokens)"
+			}
+			payload := fmt.Sprintf(`{"error":{%s,"message":%q}}`, tc.fields, message)
+			for _, streaming := range []bool{true, false} {
+				decode, body := decodeJSONResponse, payload
+				if streaming {
+					decode, body = decodeStream, terminalSmokeStream(payload, "[DONE]")
+				}
+				_, err := decode(fragmentedReader{strings.NewReader(body)}, "model", "upstream-id", "client-id", func(event domain.ModelEvent) error {
+					t.Fatalf("錯誤封包產生了模型輸出 %v", event.Type)
+					return nil
+				})
+				var pe *ProviderError
+				if !errors.As(err, &pe) || pe.Code != tc.code || pe.Message != message || pe.Retryable != tc.retry || pe.ContextWindowLimit() != tc.window || pe.RequestID != "upstream-id" || pe.ClientRequestID != "client-id" {
+					t.Fatalf("stream=%v provider error=%+v", streaming, err)
+				}
+			}
+		})
+	}
+}

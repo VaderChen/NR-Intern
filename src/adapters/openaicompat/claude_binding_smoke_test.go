@@ -3,6 +3,8 @@ package openaicompat
 import (
 	"AgenticService/src/domain"
 	"encoding/json"
+	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -78,10 +80,92 @@ func TestClaudePrefixBindingSmoke(t *testing.T) {
 	}
 }
 
-func TestClaudeInterleavedThinkingNotReorderedSmoke(t *testing.T) {
-	body := `{"type":"message","content":[{"type":"text","text":"先說明"},{"type":"thinking","thinking":"摘要","signature":"synthetic-signature"},{"type":"tool_use","id":"call","name":"lookup","input":{}}],"stop_reason":"tool_use"}`
-	response, err := decodeClaude(strings.NewReader(body), false, "synthetic", "", nil)
-	if err != nil || response.Continuation != nil || len(response.ToolCalls) != 1 || response.Content != "先說明" {
-		t.Fatalf("交錯區塊不應重新排列為續接狀態：%v", err)
+// 只有無法從紀錄還原的回覆才保存全部區塊；空白文字不送回。
+func TestClaudeKeepsWholeRepliesOnlyWhenNeeded(t *testing.T) {
+	thinking, text, call := `{"type":"thinking","thinking":"","signature":"s"}`, `{"type":"text","text":"說明"}`, `{"type":"tool_use","id":"call","name":"lookup","input":{"b":1,"a":2}}`
+	for _, test := range []struct {
+		blocks   []string
+		exact    bool
+		protocol string
+		items    int
+	}{
+		{[]string{thinking, text, call}, false, claudeContinuationProtocol, 1},
+		{[]string{thinking, thinking, text}, true, claudeContinuationProtocol, 2},
+		{[]string{thinking, text, call}, true, claudeContentProtocol, 3},
+		{[]string{thinking, `{"type":"text","text":""}`, text}, true, claudeContinuationProtocol, 1},
+		{[]string{thinking, text, `{"type":"text","text":""}`, thinking, call}, false, claudeContentProtocol, 4},
+		{[]string{text, text}, false, claudeContentProtocol, 2},
+		{[]string{text}, true, "", 0},
+		{[]string{searchCall, searchResult, text}, false, claudeContentProtocol, 3},
+		{[]string{searchAnswer}, false, claudeContentProtocol, 1},
+		{[]string{`{"type":"text","text":" 說明"}`}, true, claudeContentProtocol, 1},
+		{[]string{`{"type":"text","text":" 說明"}`}, false, "", 0},
+	} {
+		body := `{"type":"message","id":"msg","content":[` + strings.Join(test.blocks, ",") + `],"stop_reason":"end_turn"}`
+		response, _, err := decodeReply(strings.NewReader(body), false, test.exact, "synthetic", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protocol, items := "", 0
+		if state := response.Continuation; state != nil {
+			protocol, items = state.Protocol, len(state.Items)
+		}
+		if protocol != test.protocol || items != test.items {
+			t.Errorf("%v exact=%t：%q %d", test.blocks, test.exact, protocol, items)
+		}
+	}
+}
+
+// 交錯的區塊不能重新排列；另外保存整則回覆，之後照原本的次序送回。
+func TestClaudeInterleavedThinkingKeepsItsOrder(t *testing.T) {
+	body := `{"type":"message","id":"msg","content":[{"type":"text","text":"先說明"},{"type":"thinking","thinking":"摘要","signature":"synthetic-signature"},{"type":"tool_use","id":"call","name":"lookup","input":{"b":1,"a":2}}],"stop_reason":"tool_use"}`
+	response, id, err := decodeReply(strings.NewReader(body), false, false, "synthetic", "", nil)
+	if err != nil || id != "msg" || len(response.ToolCalls) != 1 || response.Content != "先說明" {
+		t.Fatalf("%+v %q %v", response, id, err)
+	}
+	state := response.Continuation
+	if state == nil || state.Protocol != claudeContentProtocol || len(state.Items) != 3 {
+		t.Fatalf("沒有保存整則回覆：%+v", state)
+	}
+	if extra := state.Bytes(); extra <= 0 || extra >= len(state.Items[0])+len(state.Items[1])+len(state.Items[2]) {
+		t.Errorf("估計上下文時重複計算文字與參數：%d", extra)
+	}
+	m, err := New(Config{UseClaude: true, BaseURL: "https://example.invalid", Model: "synthetic", APIKey: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := domain.ModelRequest{History: []domain.Message{{Role: "user", Content: "開始"}}}
+	encode := func(request domain.ModelRequest) (string, string) {
+		body, hash, _, err := m.encodeClaudeRequest(request, m.messages(request, &callEncoder{raw: true}), "synthetic", false, encodedItems[claudeMessage]{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(body.reader())
+		return string(data), hash
+	}
+	_, state.PrefixHash = encode(request)
+	state.Scope, state.Model = m.continuationScope, "synthetic"
+	reply := domain.Message{Role: "assistant", Content: response.Content, ToolCalls: response.ToolCalls, Continuation: state}
+	request.History = append(request.History, reply, domain.Message{Role: "tool", ToolCallID: "call", Content: "結果"})
+	whole := `[{"type":"text","text":"先說明"},{"thinking":"摘要","signature":"synthetic-signature","type":"thinking"},{"type":"tool_use","id":"call","name":"lookup","input":{"b":1,"a":2}}]`
+	if sent, _ := encode(request); !strings.Contains(sent, whole) {
+		t.Errorf("沒有照原順序送回：%s", sent)
+	}
+	// 改寫過的回覆、不同的前綴與已拒收的狀態都改由紀錄組出，工具呼叫仍與結果成對。
+	for name, change := range map[string]func(*domain.ModelRequest){
+		"改寫文字": func(r *domain.ModelRequest) { r.History[1].Content = "改寫後的說明" },
+		"改寫參數": func(r *domain.ModelRequest) {
+			r.History[1].ToolCalls = []domain.ToolCall{{ID: "call", Name: "lookup", Arguments: map[string]any{"a": 3}}}
+		},
+		"不同前綴": func(r *domain.ModelRequest) { r.History[0].Content = "另一個開頭" },
+		"已拒收":  func(r *domain.ModelRequest) { m.rejectContinuations(r.History, "synthetic", claudeContentProtocol) },
+	} {
+		changed := request
+		changed.History = slices.Clone(request.History)
+		change(&changed)
+		if sent, _ := encode(changed); strings.Contains(sent, "synthetic-signature") || strings.Count(sent, `"id":"call"`) != 1 || !strings.Contains(sent, `"tool_use_id":"call"`) {
+			t.Errorf("%s：%s", name, sent)
+		}
+		m.rejectedContinuations.Clear()
 	}
 }

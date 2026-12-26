@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"AgenticService/src/ports"
 	"container/heap"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,8 @@ const (
 	// commonTermRatio 是「共通詞」的判定門檻：出現在這個比例以上的工具裡，
 	// 這個詞就不再具有區分力，權重歸零。
 	commonTermRatio = 0.6
+	// toolLabelWeight 是工具標題中的詞的權重，介於說明與名稱之間。
+	toolLabelWeight = 2
 )
 
 // coreToolNames 永遠留在目錄裡，不受檢索影響。
@@ -45,13 +48,19 @@ const (
 // Run 就安靜地停在那裡，畫面上跟當機一模一樣。要等待時由檢索帶出來就好。
 var coreToolNames = map[string]bool{
 	systemShellToolName: true,
-	"file_read":         true,
-	"file_write":        true,
-	"directory_list":    true,
-	"file_search":       true,
-	"plan_get":          true,
-	"plan_create":       true,
-	"plan_step_update":  true,
+	// 啟動背景命令後才加入目錄會讓整段提示快取失效；沒有背景命令時呼叫它會立即返回。
+	domain.ShellJobToolName: true,
+	"file_read":             true,
+	"file_write":            true,
+	"directory_list":        true,
+	"file_search":           true,
+	"plan_get":              true,
+	"plan_create":           true,
+	"plan_step_update":      true,
+	// 截短註記直接點名這個工具；臨時才加入目錄會讓整段提示快取失效。
+	domain.ToolResultReadName: true,
+	// 只有使用者開啟子任務時才存在；開啟後固定留在目錄裡，提示開頭才不會隨需求改變。
+	subtaskToolName: true,
 }
 
 // toolRetriever 是工具目錄的第一層過濾，內建工具與 MCP 工具都適用。
@@ -69,6 +78,7 @@ var coreToolNames = map[string]bool{
 type toolRetriever struct {
 	active    bool
 	entries   []toolIndexEntry
+	core      []toolIndexEntry // 常駐工具，只用來判斷提問有沒有新主題。
 	idf       map[string]float64
 	indexOnce sync.Once
 	// known 只保留可選工具名稱，定義統一由 entries 持有。檢索沒命中仍可被呼叫：讓模型多跑一輪去
@@ -79,6 +89,19 @@ type toolRetriever struct {
 	// revealed 是本 run 已進入目錄的 MCP 工具：第一層命中的、探索取回的、
 	// 以及實際呼叫過的。後續每一輪都會繼續公開，模型才能連續使用同一個工具。
 	revealed map[string]bool
+	priority []string // 最新搜尋優先；同次搜尋保留相關度順序。
+	// deferring 與 loaded 見 tool_deferral.go；loaded 是 revealed 的子集。
+	deferring    bool
+	loaded       map[string]bool
+	schemaBudget int
+	counter      ports.TokenCounter
+	// changed 與 widenBudget 見 widen。
+	changed     bool
+	topic       string
+	dropped     []string
+	widenBudget int
+	// adding 代表可在對話中途新增工具而不改變提示開頭，見 added_tools.go。
+	adding bool
 }
 
 type toolIndexEntry struct {
@@ -91,9 +114,11 @@ func newToolRetriever(definitions []domain.ToolDefinition, query string, enabled
 		known:    make(map[string]struct{}, len(definitions)),
 		entries:  make([]toolIndexEntry, 0, len(definitions)),
 		revealed: map[string]bool{},
+		loaded:   map[string]bool{},
 	}
 	for _, definition := range definitions {
 		if retrievalExempt(definition.Name) {
+			retriever.core = append(retriever.core, toolIndexEntry{definition: definition})
 			continue
 		}
 		retriever.known[definition.Name] = struct{}{}
@@ -109,6 +134,7 @@ func newToolRetriever(definitions []domain.ToolDefinition, query string, enabled
 	retriever.active = true
 	for _, definition := range retriever.search(query, mcpRetrievalLimit) {
 		retriever.revealed[definition.Name] = true
+		retriever.priority = append(retriever.priority, definition.Name)
 	}
 	return retriever
 }
@@ -122,9 +148,37 @@ func (t *toolRetriever) stage(definitions []domain.ToolDefinition) []domain.Tool
 		return definitions
 	}
 	t.mu.Lock()
+	t.widen(definitions)
 	result := make([]domain.ToolDefinition, 0, min(len(definitions)+1, len(t.revealed)+len(coreToolNames)+1))
+	shown := t.revealed
+	if t.deferring && len(t.loaded) > 0 {
+		shown = make(map[string]bool, len(t.revealed))
+		for name := range t.revealed {
+			shown[name] = !t.loaded[name]
+		}
+	}
+	if t.schemaBudget > 0 {
+		shown = map[string]bool{}
+		remaining := t.schemaBudget
+		catalog := make(map[string]domain.ToolDefinition, len(definitions))
+		for _, d := range definitions {
+			catalog[d.Name] = d
+		}
+		for _, name := range t.priority {
+			d, ok := catalog[name]
+			if !ok {
+				continue
+			}
+			cost := t.counter.EstimateTools([]domain.ToolDefinition{d})
+			if cost > remaining && len(shown) > 0 {
+				continue
+			}
+			shown[name] = true
+			remaining -= cost
+		}
+	}
 	for _, definition := range definitions {
-		if !retrievalExempt(definition.Name) && !t.revealed[definition.Name] {
+		if !retrievalExempt(definition.Name) && !shown[definition.Name] {
 			continue
 		}
 		result = append(result, definition)
@@ -153,6 +207,23 @@ func (t *toolRetriever) recognizable(active []domain.ToolDefinition) []domain.To
 	return result
 }
 
+// unlocked 在備援階段開放更多工具時呼叫。其中有已選入、先前卻不能列出的工具時，下一輪的目錄必定改變，
+// 因此與換主題一樣一次補足，見 widen。
+func (t *toolRetriever) unlocked(definitions []domain.ToolDefinition) {
+	if !t.enabled() {
+		return
+	}
+	staged := availableToolNames(stagedToolDefinitions(definitions, false))
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, definition := range definitions {
+		if !staged[definition.Name] && (retrievalExempt(definition.Name) || t.revealed[definition.Name]) {
+			t.changed = true
+			return
+		}
+	}
+}
+
 // reveal 把工具加進目錄，讓後續回合看得到它。
 func (t *toolRetriever) reveal(names ...string) {
 	if !t.enabled() {
@@ -160,11 +231,23 @@ func (t *toolRetriever) reveal(names ...string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, name := range names {
-		if _, ok := t.known[name]; ok {
-			t.revealed[name] = true
+	order := make([]string, 0, len(t.revealed)+len(names))
+	seen := map[string]bool{}
+	for _, group := range [][]string{names, t.priority} {
+		for _, name := range group {
+			if _, ok := t.known[name]; ok && !seen[name] {
+				order = append(order, name)
+				if !t.revealed[name] {
+					t.changed = true
+					if t.deferring {
+						t.loaded[name] = true
+					}
+				}
+				t.revealed[name], seen[name] = true, true
+			}
 		}
 	}
+	t.priority = order
 }
 
 func (t *toolRetriever) revealedCount() int {
@@ -178,6 +261,9 @@ func (t *toolRetriever) ensureIndex() {
 	t.indexOnce.Do(func() {
 		for index := range t.entries {
 			t.entries[index].terms = indexToolTerms(t.entries[index].definition)
+		}
+		for index := range t.core {
+			t.core[index].terms = indexToolTerms(t.core[index].definition)
 		}
 		t.idf = inverseDocumentFrequency(t.entries)
 	})
@@ -217,14 +303,23 @@ func (h *toolSearchHeap) Pop() any {
 
 // search 依相關度排序回傳工具，分數為 0 的不回傳。
 func (t *toolRetriever) search(query string, limit int) []domain.ToolDefinition {
-	if t == nil || len(t.entries) == 0 || limit <= 0 {
+	matches := t.rank(query, limit)
+	if matches == nil {
 		return nil
 	}
-	terms := map[string]bool{}
-	textutil.VisitSearchTerms(query, func(term string) {
-		terms[term] = true
-	})
-	if len(terms) == 0 {
+	result := make([]domain.ToolDefinition, 0, len(matches))
+	for _, match := range matches {
+		result = append(result, t.entries[match.entry].definition)
+	}
+	return result
+}
+
+func (t *toolRetriever) rank(query string, limit int) []toolSearchMatch {
+	return t.rankTerms(queryTerms(query), limit)
+}
+
+func (t *toolRetriever) rankTerms(terms map[string]bool, limit int) []toolSearchMatch {
+	if t == nil || len(t.entries) == 0 || limit <= 0 || len(terms) == 0 {
 		return nil
 	}
 	t.ensureIndex()
@@ -250,11 +345,29 @@ func (t *toolRetriever) search(query string, limit int) []domain.ToolDefinition 
 	sort.Slice(matches.matches, func(i, j int) bool {
 		return matches.better(matches.matches[i], matches.matches[j])
 	})
-	result := make([]domain.ToolDefinition, 0, matches.Len())
-	for _, match := range matches.matches {
-		result = append(result, t.entries[match.entry].definition)
+	return matches.matches
+}
+
+func queryTerms(query string) map[string]bool {
+	terms := map[string]bool{}
+	textutil.VisitSearchTerms(query, func(term string) {
+		terms[term] = true
+	})
+	return terms
+}
+
+// termsBeyondCore 去掉提問中常駐工具名稱與標題已有的詞。說明不算：順帶提到不代表工具就是做這件事。
+func (t *toolRetriever) termsBeyondCore(query string) map[string]bool {
+	t.ensureIndex()
+	terms := queryTerms(query)
+	for index := range t.core {
+		for term, weight := range t.core[index].terms {
+			if weight >= toolLabelWeight {
+				delete(terms, term)
+			}
+		}
 	}
-	return result
+	return terms
 }
 
 // execute 處理 find_tools 呼叫，回傳工具名稱與呼叫參數，並把命中的工具
@@ -275,7 +388,28 @@ func (t *toolRetriever) execute(call domain.ToolCall) domain.ToolExecution {
 		result.IsError = true
 		return result
 	}
-	matches := t.search(query, findToolsResultLimit)
+	namesInQuery := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	})
+	var matches []domain.ToolDefinition
+	exact := make(map[string]bool, len(namesInQuery))
+	for _, name := range namesInQuery {
+		exact[name] = true
+	}
+	for _, entry := range t.entries {
+		if exact[strings.ToLower(entry.definition.Name)] {
+			matches = append(matches, entry.definition)
+		}
+	}
+	limit := findToolsResultLimit
+	if t.schemaBudget > 0 {
+		limit = 1
+	}
+	if len(matches) == 0 {
+		matches = t.search(query, limit)
+	} else {
+		matches = matches[:min(len(matches), limit)]
+	}
 	if len(matches) == 0 {
 		result.Content = fmt.Sprintf("找不到符合「%s」的工具。%s", query, t.nameHint())
 		result.Details = map[string]any{"query": query, "matched": 0}
@@ -294,6 +428,9 @@ func (t *toolRetriever) execute(call domain.ToolCall) domain.ToolExecution {
 		}
 		payload = append(payload, entry)
 	}
+	t.mu.Lock()
+	t.topic = query
+	t.mu.Unlock()
 	t.reveal(names...)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -395,7 +532,7 @@ func indexToolTerms(definition domain.ToolDefinition) map[string]float64 {
 		})
 	}
 	add(definition.Description, 1)
-	add(definition.Label, 2)
+	add(definition.Label, toolLabelWeight)
 	add(definition.Name, 3)
 	return terms
 }

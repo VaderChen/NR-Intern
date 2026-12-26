@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	pdf "github.com/ledongthuc/pdf"
 )
@@ -57,24 +58,21 @@ func readPDF(ctx context.Context, filePath string, options readOptions) (result 
 	if endPage > pageCount {
 		endPage = pageCount
 	}
-	fonts := map[string]*pdf.Font{}
+	fonts := pdfFonts{}
 	var output strings.Builder
 	extractedCharacters := 0
 	for pageNumber := startPage; pageNumber <= endPage; pageNumber++ {
 		if err := ctx.Err(); err != nil {
 			return documentReadResult{}, err
 		}
+		if options.StopAfter > 0 && output.Len() > options.StopAfter {
+			break
+		}
 		page := reader.Page(pageNumber)
 		if page.V.IsNull() {
 			continue
 		}
-		for _, name := range page.Fonts() {
-			if _, exists := fonts[name]; !exists {
-				font := page.Font(name)
-				fonts[name] = &font
-			}
-		}
-		text, textErr := page.GetPlainText(fonts)
+		text, textErr := fonts.pageText(ctx, page)
 		if textErr != nil {
 			return documentReadResult{}, fmt.Errorf("extract PDF page %d: %w", pageNumber, textErr)
 		}
@@ -94,6 +92,9 @@ func readPDF(ctx context.Context, filePath string, options readOptions) (result 
 	warnings := []string{}
 	if extractedCharacters == 0 {
 		warnings = append(warnings, "selected pages contain no extractable text; the PDF may be scanned and require OCR")
+	}
+	if unmapped := strings.Count(output.String(), string(utf8.RuneError)); unmapped > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d characters have no Unicode mapping in the PDF fonts and are shown as %c; do not guess them, use OCR or another copy", unmapped, utf8.RuneError))
 	}
 	return documentReadResult{
 		Format:   string(formatPDF),

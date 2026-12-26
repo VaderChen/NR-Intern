@@ -18,16 +18,14 @@ func main() {
 	listenOverride := flag.String("listen", "", "覆寫 HTTP 監聽位址")
 	dataOverride := flag.String("data-dir", "", "覆寫資料目錄")
 	flag.Parse()
+	bootstrap.LimitParallelism()
 
-	config, err := bootstrap.LoadConfig(*configPath)
+	config, err := bootstrap.LoadConfigForData(*configPath, *dataOverride)
 	if err != nil {
 		fatal(err)
 	}
 	if *listenOverride != "" {
 		config.ListenAddress = *listenOverride
-	}
-	if *dataOverride != "" {
-		config.DataDir = *dataOverride
 	}
 	runtime, err := bootstrap.Build(config)
 	if err != nil {

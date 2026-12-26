@@ -2,6 +2,7 @@ package openaicompat
 
 import (
 	"AgenticService/src/domain"
+	"AgenticService/src/ports"
 	"context"
 	"encoding/json"
 	"errors"
@@ -116,7 +117,7 @@ func TestClaudeTerminalAndNoReplaySmoke(t *testing.T) {
 		t.Fatal("退避未取消", err, count)
 	}
 	// 每 byte 分段仍能正確組合 UTF-8 與 CRLF。
-	result, err := decodeClaude(fragmentedReader{strings.NewReader(claudeSmokeStream(start, text, `{"type":"content_block_stop","index":0}`, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, `{"type":"message_stop"}`))}, true, "synthetic", "", nil)
+	result, _, err := decodeReply(fragmentedReader{strings.NewReader(claudeSmokeStream(start, text, `{"type":"content_block_stop","index":0}`, `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, `{"type":"message_stop"}`))}, true, false, "synthetic", "", nil)
 	if err != nil || result.Content != "中文" {
 		t.Fatal("分段串流錯誤", err)
 	}
@@ -173,4 +174,11 @@ func TestClaudeRetryExhaustionSmoke(t *testing.T) {
 			t.Fatalf("HTTP %d 重試次數：got=%d want=%d err=%v", status, count, want, err)
 		}
 	}
+}
+
+// decodeReply 解讀一則完整的回覆，另外回傳上游的回覆 ID。
+func decodeReply(reader io.Reader, streaming, exact bool, model, requestID string, sink ports.ModelEventSink) (domain.ModelResponse, string, error) {
+	var reply claudeReply
+	response, err := decodeClaude(reader, streaming, exact, model, requestID, &reply, sink)
+	return response, reply.id, err
 }

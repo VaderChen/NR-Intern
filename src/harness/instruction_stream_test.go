@@ -60,25 +60,33 @@ func TestInstructionTextStreamKeepsToolJSONPrivate(t *testing.T) {
 }
 
 func TestInstructionTextStreamSuppressesToolJSONAfterProviderPreface(t *testing.T) {
-	stream := &instructionTextStream{}
-	emitted := []string{}
-	emit := func(delta string) error {
-		emitted = append(emitted, delta)
-		return nil
-	}
-	for _, delta := range []string{
-		"我會先更新檔案，再驗證結果。",
-		`{"ty`,
-		`pe":"tool_use","tool":"shell_exec",`,
-		`"input":{"command":"printf ok"}}`,
-	} {
-		if err := stream.Push(delta, emit); err != nil {
-			t.Fatalf("Push: %v", err)
+	const preface = "我會先更新檔案，再驗證結果。"
+	for _, wrapper := range []string{"", "[ \n "} {
+		stream := &instructionTextStream{}
+		var emitted strings.Builder
+		emit := func(delta string) error {
+			emitted.WriteString(delta)
+			return nil
 		}
-	}
-	visible := strings.Join(emitted, "")
-	if visible != "我會先更新檔案，再驗證結果。" || strings.Contains(visible, "tool_use") {
-		t.Fatalf("embedded tool instruction leaked as answer: %q", visible)
+		for _, delta := range []string{
+			preface,
+			wrapper,
+			`{"ty`,
+			`pe":"tool_use","tool":"shell_exec",`,
+			`"input":{"command":"printf ok"}}`,
+		} {
+			if err := stream.Push(delta, emit); err != nil {
+				t.Fatalf("Push: %v", err)
+			}
+		}
+		if wrapper != "" {
+			if err := stream.Push("]", emit); err != nil {
+				t.Fatalf("Push: %v", err)
+			}
+		}
+		if emitted.String() != preface {
+			t.Fatalf("工具指令外框 %q 洩漏至回答：%q", wrapper, emitted.String())
+		}
 	}
 }
 
@@ -134,18 +142,19 @@ func TestRunInstructionModeEmitsProviderTextDeltas(t *testing.T) {
 	if result.Message.Content != "你好，這是串流回答。" {
 		t.Fatalf("result = %q", result.Message.Content)
 	}
-	if strings.Join(deltas, "") != result.Message.Content || len(deltas) != len(model.deltas[0]) {
-		t.Fatalf("message deltas = %#v, want provider chunks %#v", deltas, model.deltas[0])
+	// 連續到達的片段會合併；首字仍須立即送出，後續內容也必須以串流送達。
+	if strings.Join(deltas, "") != result.Message.Content || len(deltas) < 2 || deltas[0] != model.deltas[0][0] {
+		t.Fatalf("message deltas = %#v, provider chunks %#v", deltas, model.deltas[0])
 	}
 }
 
 func TestRunInstructionModeDoesNotExposeStreamedToolJSON(t *testing.T) {
 	session := testSession()
 	sessions := newMemorySessions(session)
-	toolJSON := `{"type":"tool_use","tool":"directory_list","input":{"path":"."}}`
+	toolJSON := "[ \n" + `{"type":"tool_use","tool":"directory_list","input":{"path":"."}}]`
 	model := &instructionStreamingModel{
 		deltas: [][]string{
-			{"{", `"type":"tool_use",`, `"tool":"directory_list",`, `"input":{"path":"."}}`},
+			{"[", " \n", "{", `"type":"tool_use",`, `"tool":"directory_list",`, `"input":{"path":"."}}]`},
 			{"已", "完成目錄分析。"},
 		},
 		responses: []domain.ModelResponse{

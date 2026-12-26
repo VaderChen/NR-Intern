@@ -2,6 +2,7 @@ package harness
 
 import (
 	"AgenticService/src/domain"
+	"AgenticService/src/tokens"
 	"strings"
 	"testing"
 )
@@ -31,7 +32,7 @@ func TestCharacterGatesCountToolCallArguments(t *testing.T) {
 		t.Fatalf("shapedCharacters 也要含參數，得到 %d", shaped)
 	}
 	// 上限比這一則還小時，保留則數不該因為「看起來是空的」而多留。
-	if retained := retainCountWithinCharacters(sequenced, 100); retained != 1 {
+	if retained := retainCountWithin(tokens.NewHeuristicCounter(), sequenced, 24_000, 100, 1_000_000); retained != 1 {
 		t.Fatalf("至少保留一則，得到 %d", retained)
 	}
 }
@@ -49,10 +50,10 @@ func TestShapedCharactersStillCapsToolResultsOnly(t *testing.T) {
 
 // 沒有工具呼叫時行為不變，避免這個改動悄悄改動既有的壓縮時機。
 func TestToolCallCharactersIsZeroWithoutCalls(t *testing.T) {
-	if got := toolCallCharacters(nil); got != 0 {
+	if got := historyCharacters([]domain.Message{{Role: "assistant"}}); got != 0 {
 		t.Fatalf("沒有工具呼叫應為 0，得到 %d", got)
 	}
-	if got := toolCallCharacters([]domain.ToolCall{{ID: "call_1", Name: "x"}}); got != 1 {
+	if got := historyCharacters([]domain.Message{{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call_1", Name: "x"}}}}); got != 1 {
 		t.Fatalf("只有名稱時應只算名稱，得到 %d", got)
 	}
 }

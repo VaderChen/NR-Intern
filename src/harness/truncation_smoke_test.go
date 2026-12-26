@@ -49,7 +49,7 @@ func TestTruncationRecoverySmoke(t *testing.T) {
 					t.Fatalf("次數或收尾錯誤：requests=%d empty=%d ends=%d", len(model.requests), emptyRetries, ended)
 				}
 				request := model.requests[1]
-				if !strings.Contains(request.SystemPrompt+request.HostPrompt+request.PhasePrompt+request.ContextPrompt, "不可重做") {
+				if !strings.Contains(request.SystemPrompt+request.HostPrompt+steeringText(request), "不可重做") {
 					t.Fatal("缺少有界恢復指令")
 				}
 				messages, _ := sessions.ListMessages(context.Background(), testSession().ID)

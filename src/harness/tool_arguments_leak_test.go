@@ -148,7 +148,7 @@ func TestRunRepairsNativeArgumentsLeak(t *testing.T) {
 		t.Fatalf("no repair turn happened: %d model calls", len(model.requests))
 	}
 	repair := model.requests[1]
-	steering := repair.SystemPrompt + repair.HostPrompt + repair.PhasePrompt + repair.ContextPrompt
+	steering := repair.SystemPrompt + repair.HostPrompt + steeringText(repair)
 	if !strings.Contains(steering, "tool_protocol_repair") || !strings.Contains(steering, "document_create") {
 		t.Fatalf("the repair turn did not name the tool: %s", steering)
 	}

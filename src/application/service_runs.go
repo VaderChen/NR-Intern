@@ -18,6 +18,14 @@ func (s *Service) ListRuns(ctx context.Context, sessionID string) ([]domain.Run,
 	return s.runs.List(ctx, strings.TrimSpace(sessionID))
 }
 
+// ListRunStates 見 ports.RunStateLister；儲存層沒有提供時退回完整列表。
+func (s *Service) ListRunStates(ctx context.Context, sessionID string) ([]domain.Run, error) {
+	if lister, ok := s.runs.(ports.RunStateLister); ok {
+		return lister.ListStates(ctx, sessionID)
+	}
+	return s.runs.List(ctx, sessionID)
+}
+
 func (s *Service) GetRun(ctx context.Context, runID string) (domain.Run, error) {
 	return s.runs.Get(ctx, strings.TrimSpace(runID))
 }
@@ -90,39 +98,9 @@ func (s *Service) startRunLocked(ctx context.Context, input domain.RunInput, bef
 	input.ThinkingMode = thinkingMode
 	// 保存到 Run metadata，讓重試時不會因 Session 後來變更而改變原本的設定。
 	input.Metadata["thinking_mode"] = thinkingMode
-	sandboxRoots := []string{}
-	ephemeralProjectID := ""
-	// 後端內部流程（排程執行器）帶進來的沙箱優先，讓相對路徑以它為基準。
-	for _, root := range input.SandboxRoots {
-		if root = strings.TrimSpace(root); root != "" {
-			sandboxRoots = appendUniqueString(sandboxRoots, root)
-		}
-	}
-	if session.ProjectID != "" {
-		project, projectErr := s.projects.Get(ctx, session.ProjectID)
-		if projectErr != nil {
-			return domain.Run{}, projectErr
-		}
-		if project.Ephemeral {
-			if s.ephemeralProjects == nil {
-				return domain.Run{}, fmt.Errorf("%w: memory-isolated project support is unavailable", domain.ErrConflict)
-			}
-			root, prepareErr := s.ephemeralProjects.Prepare(ctx, project.ID, project.RAMDiskSizeMB)
-			if prepareErr != nil {
-				return domain.Run{}, fmt.Errorf("prepare memory-isolated project: %w", prepareErr)
-			}
-			sandboxRoots = appendUniqueString(sandboxRoots, root)
-			ephemeralProjectID = project.ID
-		} else {
-			for _, root := range project.SandboxRoots {
-				sandboxRoots = appendUniqueString(sandboxRoots, root)
-			}
-		}
-	}
-	// Session 私有工作目錄由後端建立，用來容納對話附件與未綁定 Project 的工作。
-	// Project 根目錄仍排第一，確保相對路徑維持以 Project 為基準。
-	if workspaceRoot, _ := session.Metadata["workspace_root"].(string); ephemeralProjectID == "" && strings.TrimSpace(workspaceRoot) != "" {
-		sandboxRoots = appendUniqueString(sandboxRoots, strings.TrimSpace(workspaceRoot))
+	sandboxRoots, ephemeralProjectID, err := s.sandboxRoots(ctx, session, input.SandboxRoots)
+	if err != nil {
+		return domain.Run{}, err
 	}
 	if len(sandboxRoots) > 0 {
 		input.Metadata["sandbox_roots"] = sandboxRoots
@@ -308,7 +286,7 @@ func (s *Service) WaitRun(ctx context.Context, runID string, afterSequence int64
 		if err != nil {
 			return domain.Run{}, err
 		}
-		run, events, err := s.ReadRunEventBatch(ctx, runID, afterSequence)
+		run, events, more, err := s.ReadRunEventBatch(ctx, runID, afterSequence)
 		if err != nil {
 			unsubscribe()
 			return domain.Run{}, err
@@ -322,6 +300,10 @@ func (s *Service) WaitRun(ctx context.Context, runID string, afterSequence int64
 				}
 			}
 			afterSequence = event.Sequence
+		}
+		if more {
+			unsubscribe()
+			continue
 		}
 		if terminalRun(run.Status) {
 			unsubscribe()

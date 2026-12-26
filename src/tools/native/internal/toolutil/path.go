@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ResolvePath 將模型提供的路徑限制在單一 Sandbox 根目錄，並防止既有 symlink 逃逸。
@@ -46,6 +48,9 @@ func ResolvePath(workspaceRoot, requested string, mustExist bool) (string, error
 		if resolvedCandidate, _, resolveErr := resolveExistingPath(candidate); resolveErr == nil {
 			aligned = resolvedCandidate
 		}
+		if !withinIgnoringCase(root, aligned) {
+			return "", fmt.Errorf("path escapes the sandbox")
+		}
 		aligned = alignPathCase(aligned)
 		if !Within(alignPathCase(root), aligned) {
 			return "", fmt.Errorf("path escapes the sandbox")
@@ -61,13 +66,40 @@ func ResolvePath(workspaceRoot, requested string, mustExist bool) (string, error
 	}
 	candidate = resolved
 	if !Within(root, candidate) {
-		if aligned := alignPathCase(candidate); Within(root, aligned) {
-			candidate = aligned
-		} else {
+		aligned := candidate
+		if withinIgnoringCase(root, candidate) {
+			aligned = alignPathCase(candidate)
+		}
+		if !Within(root, aligned) {
 			return "", fmt.Errorf("symlink target escapes the sandbox")
 		}
+		candidate = aligned
 	}
 	return candidate, nil
+}
+
+// withinIgnoringCase 只用來排除：alignPathCase 只會改變大小寫，忽略大小寫仍不在根目錄內就一定在外面，
+// 不必再逐層列出目錄。回傳 true 時仍要對齊後以 Within 確認。
+func withinIgnoringCase(root, candidate string) bool {
+	return Within(foldPath(root), foldPath(candidate))
+}
+
+// foldPath 讓 strings.EqualFold 視為相同的路徑得到同一個字串；結果只供比對，不能拿來開檔。
+func foldPath(path string) string {
+	return strings.Map(func(character rune) rune {
+		if character < utf8.RuneSelf {
+			// 只有 k 與 s 另有非 ASCII 的對應字元，都折疊到大寫字母。
+			if 'a' <= character && character <= 'z' {
+				character -= 'a' - 'A'
+			}
+			return character
+		}
+		smallest := character
+		for next := unicode.SimpleFold(character); next != character; next = unicode.SimpleFold(next) {
+			smallest = min(smallest, next)
+		}
+		return smallest
+	}, path)
 }
 
 // alignPathCase 回傳路徑在磁碟上的真實大小寫。
@@ -220,23 +252,30 @@ func Within(root, candidate string) bool {
 // 兩邊必須是同一種形式，否則在 data_dir 位於 symlink 之後的平台（macOS 的
 // /tmp -> /private/tmp、/var -> /private/var）會算出一長串 ../.. 前綴。
 func DisplayPath(workspaceRoot, path string) string {
-	root := workspaceRoot
-	if evaluated, err := filepath.EvalSymlinks(root); err == nil {
-		root = evaluated
-	}
-	relative, err := filepath.Rel(root, path)
-	if err != nil {
-		return filepath.ToSlash(path)
-	}
-	return filepath.ToSlash(relative)
+	return PathDisplay([]string{workspaceRoot})(path)
 }
 
 // DisplayPathInRoots 在單一根目錄時維持相對路徑；多根目錄時回傳絕對路徑，避免同名資料夾造成歧義。
 func DisplayPathInRoots(workspaceRoots []string, path string) string {
-	if len(workspaceRoots) == 1 {
-		return DisplayPath(workspaceRoots[0], path)
+	return PathDisplay(workspaceRoots)(path)
+}
+
+// PathDisplay 與 DisplayPathInRoots 相同，但根目錄只解析一次；逐檔列舉或搜尋時使用。
+func PathDisplay(workspaceRoots []string) func(path string) string {
+	if len(workspaceRoots) != 1 {
+		return filepath.ToSlash
 	}
-	return filepath.ToSlash(path)
+	root := workspaceRoots[0]
+	if evaluated, err := filepath.EvalSymlinks(root); err == nil {
+		root = evaluated
+	}
+	return func(path string) string {
+		relative, err := filepath.Rel(root, path)
+		if err != nil {
+			return filepath.ToSlash(path)
+		}
+		return filepath.ToSlash(relative)
+	}
 }
 
 // ProducedFiles 在工具結果的 details 裡標記這次實際產生或修改的檔案。

@@ -251,7 +251,7 @@ func TestEventIndexEvictionResumeSmoke(t *testing.T) {
 	}
 	lock := r.runLock("run_synthetic")
 	lock.Lock()
-	_, err = r.lastSequenceLocked(ctx, "run_synthetic", path)
+	_, _, err = r.lastSequenceLocked(ctx, "run_synthetic", path, nil)
 	lock.Unlock()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("淘汰後索引重建未接受取消：%v", err)

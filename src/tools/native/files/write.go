@@ -41,7 +41,7 @@ func (t *WriteTool) Definition() domain.ToolDefinition {
 				"path":          map[string]any{"type": "string"},
 				"content":       map[string]any{"type": "string", "description": "完整 UTF-8 檔案內容；網頁請提供原始 HTML/CSS/JavaScript，不包 Markdown 程式碼圍欄，不預先轉成 HTML entities"},
 				"overwrite":     map[string]any{"type": "boolean", "default": false},
-				"create_parent": map[string]any{"type": "boolean", "default": false},
+				"create_parent": map[string]any{"type": "boolean", "default": false, "description": "上層目錄不存在時一併建立"},
 			},
 			"required": []string{"path", "content"},
 		},
@@ -72,6 +72,8 @@ func (t *WriteTool) Execute(ctx context.Context, invocation tools.Invocation, _ 
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			return fileFailure(invocation.Call, err.Error()), nil
 		}
+	} else if err := toolutil.RequireParentDirectory(sandboxRoots, path); err != nil {
+		return fileFailure(invocation.Call, err.Error()), nil
 	}
 	mode := os.FileMode(0o640)
 	if info, statErr := os.Stat(path); statErr == nil {
@@ -81,7 +83,7 @@ func (t *WriteTool) Execute(ctx context.Context, invocation tools.Invocation, _ 
 		mode = info.Mode().Perm()
 	}
 	overwrite := toolutil.Bool(invocation.Call.Arguments, "overwrite", false)
-	if err := toolutil.AtomicWriteFile(path, []byte(content), mode, overwrite); err != nil {
+	if err := toolutil.AtomicWriteFile(path, []byte(content), mode, overwrite, invocation.BeforeWrite); err != nil {
 		return fileFailure(invocation.Call, err.Error()), nil
 	}
 	bytesWritten := len([]byte(content))

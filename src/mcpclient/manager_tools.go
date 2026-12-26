@@ -100,29 +100,21 @@ func (m *Manager) refreshTools(ctx context.Context, state *serverState) error {
 	state.mu.RLock()
 	session := state.session
 	config := state.config
+	resourceLinked := state.resourceLinked
 	state.mu.RUnlock()
 	if session == nil {
 		return fmt.Errorf("MCP %q 尚未連線", config.ID)
 	}
 	serverInstructions := ""
+	offersTools := true
 	if initialize := session.InitializeResult(); initialize != nil {
 		serverInstructions = truncateUTF8(strings.TrimSpace(initialize.Instructions), maxServerInstructions)
-		if initialize.Capabilities != nil && initialize.Capabilities.Tools == nil {
-			// MCP Server 可以只提供 resources/prompts 而沒有 tools。這不是
-			// 連線錯誤，工具目錄應保持為空並標記已同步。
-			state.mu.Lock()
-			state.tools = map[string]resolvedTool{}
-			state.toolsDirty = false
-			state.status = "connected"
-			state.lastError = ""
-			state.updatedAt = time.Now().UTC()
-			state.mu.Unlock()
-			return nil
-		}
+		// MCP Server 可以只提供 resources/prompts 而沒有 tools。這不是連線錯誤，工具目錄應保持為空並標記已同步。
+		offersTools = initialize.Capabilities == nil || initialize.Capabilities.Tools != nil
 	}
 	remoteTools := []*mcp.Tool{}
 	params := &mcp.ListToolsParams{}
-	for {
+	for offersTools {
 		result, err := session.ListTools(ctx, params)
 		if err != nil {
 			if isUnsupportedMCPMethod(err) {
@@ -148,6 +140,9 @@ func (m *Manager) refreshTools(ctx context.Context, state *serverState) error {
 		params.Cursor = result.NextCursor
 	}
 	sort.SliceStable(remoteTools, func(i, j int) bool { return remoteTools[i].Name < remoteTools[j].Name })
+	if offersResources(ctx, session, resourceLinked) {
+		remoteTools = append(remoteTools, resourceTool())
+	}
 	available := make([]ToolInfo, 0, len(remoteTools))
 	for _, tool := range remoteTools {
 		if tool == nil || strings.TrimSpace(tool.Name) == "" {

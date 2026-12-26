@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -43,7 +44,10 @@ func (t *UpdateStepTool) verifyEvidence(ctx context.Context, invocation tools.In
 	found := map[string]domain.PlanEvidence{}
 	sequences := map[string]int64{}
 	var lastMutation int64
-	var cursor int64
+	cursor, err := t.evidenceStart(ctx, invocation.Session.ID, *since)
+	if err != nil {
+		return nil, err
+	}
 	for {
 		entries, more, err := t.Sessions.ListEntriesPage(ctx, invocation.Session.ID, cursor, 256)
 		if err != nil {
@@ -88,4 +92,15 @@ func (t *UpdateStepTool) verifyEvidence(ctx context.Context, invocation tools.In
 		return nil, fmt.Errorf("%w: 驗證後仍有可能改變外部狀態的工具操作，請重新查證並提供最新結果 ID", domain.ErrInvalidInput)
 	}
 	return proofs, nil
+}
+
+// evidenceStart 回傳可以略過的最後一個序號。驗證多半在目前的 Run 內開始，這個 Run 之前的
+// 紀錄都早於 since，不必讀取；長對話每完成一個步驟都從頭讀取會愈來愈慢。
+// 驗證從更早的 Run 開始，或找不到 Run 的起點時，從頭讀取。
+func (t *UpdateStepTool) evidenceStart(ctx context.Context, sessionID string, since time.Time) (int64, error) {
+	started, err := t.Sessions.LatestEntryOfType(ctx, sessionID, domain.SessionEntryOperationStarted)
+	if errors.Is(err, domain.ErrNotFound) || err == nil && !started.CreatedAt.Before(since) {
+		return 0, nil
+	}
+	return started.Sequence, err
 }

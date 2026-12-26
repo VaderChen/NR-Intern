@@ -58,3 +58,29 @@ type MCPTestResult struct {
 	Tools     []MCPToolSetting `json:"tools,omitempty"`
 	Error     string           `json:"error,omitempty"`
 }
+
+// MCPPrompt 是 MCP Server 提供、由使用者選用的提示範本。
+type MCPPrompt struct {
+	ServerID    string              `json:"server_id"`
+	ServerName  string              `json:"server_name"`
+	Name        string              `json:"name"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description,omitempty"`
+	Arguments   []MCPPromptArgument `json:"arguments,omitempty"`
+}
+
+type MCPPromptArgument struct {
+	Name        string `json:"name"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required"`
+}
+
+type MCPPromptInput struct {
+	Name      string            `json:"name"`
+	Arguments map[string]string `json:"arguments,omitempty"`
+}
+
+type MCPPromptText struct {
+	Text string `json:"text"`
+}

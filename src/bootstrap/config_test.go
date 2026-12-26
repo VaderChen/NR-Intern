@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"AgenticService/src/domain"
 	"log/slog"
+	"math"
+	"strings"
 	"testing"
 )
 
@@ -103,11 +105,19 @@ func TestValidateConfigNormalizesModelPrices(t *testing.T) {
 
 func TestValidateConfigRejectsInvalidModelPrice(t *testing.T) {
 	config := DefaultConfig()
-	config.ModelPrices = map[string]map[string]domain.ModelPrice{
-		"openai-compatible": {"gpt-4o-mini": {InputPerMillion: -1}},
-	}
-	if err := validateConfig(&config); err == nil {
-		t.Fatal("negative model price was accepted")
+	negative, invalid := -1.0, math.NaN()
+	for name, price := range map[string]domain.ModelPrice{
+		"input_per_million":       {InputPerMillion: -1},
+		"output_per_million":      {OutputPerMillion: invalid},
+		"cache_read_per_million":  {CacheReadPerMillion: &negative},
+		"cache_write_per_million": {CacheWritePerMillion: &invalid},
+		"fast_multiplier":         {FastMultiplier: -1},
+		"web_search_per_thousand": {WebSearchPerThousand: &negative},
+	} {
+		config.ModelPrices = map[string]map[string]domain.ModelPrice{"openai-compatible": {"gpt-4o-mini": price}}
+		if err := validateConfig(&config); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("invalid %s was accepted: %v", name, err)
+		}
 	}
 }
 

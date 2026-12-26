@@ -17,6 +17,7 @@
     "plan_get",
     "plan_create",
     "plan_step_update",
+    "tool_result_read",
     "directory_list",
     "directory_create",
     "file_read",
@@ -36,6 +37,7 @@
     "document_render",
     "http_fetch",
     "shell_exec",
+    "shell_job",
     "wait_for",
     "ssh_exec",
     "ssh_wait",
@@ -90,6 +92,7 @@
       "gpt-4o-mini": {
         "input_per_million": 0.15,
         "output_per_million": 0.6,
+        "cache_read_per_million": 0.075,
         "currency": "USD"
       }
     }
@@ -144,6 +147,11 @@
   },
   "extended_tools": false,
   "tool_retrieval": true,
+  "project_documents": true,
+  "image_input": true,
+  "pdf_input": false,
+  "file_history": true,
+  "subtasks": false,
   "memory_space": false,
   "memory_isolated_projects": true
 }

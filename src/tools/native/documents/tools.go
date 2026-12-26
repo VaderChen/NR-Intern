@@ -17,6 +17,8 @@ const (
 	defaultMaxDocumentBytes = int64(128 * 1024 * 1024)
 	defaultMaxOutputBytes   = 512 * 1024
 	maxExpandedEntryBytes   = int64(64 * 1024 * 1024)
+	// 串流讀取時，直接跳過的內容不占記憶體，不計入上面的限制；仍設總量上限以防惡意壓縮檔。
+	maxStreamedEntryBytes = int64(512 * 1024 * 1024)
 )
 
 type InspectTool struct {
@@ -60,6 +62,8 @@ type readOptions struct {
 	EndRow         int
 	MaxCharacters  int
 	IncludeFormula bool
+	// StopAfter 是呼叫端截斷內容的位置，超過後不必再產生內容；0 代表需要完整範圍（例如比較文件）。
+	StopAfter int
 }
 
 type documentReadResult struct {
@@ -142,7 +146,7 @@ func (t *InspectTool) Execute(ctx context.Context, invocation tools.Invocation, 
 	if err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
-	encoded, err := json.MarshalIndent(inspection, "", "  ")
+	encoded, err := json.Marshal(inspection)
 	if err != nil {
 		return documentFailure(invocation.Call, fmt.Sprintf("encode document inspection: %v", err)), nil
 	}
@@ -177,6 +181,7 @@ func (t *ReadTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 		EndRow:         toolutil.Int(arguments, "end_row", 0, 0, 10_000_000),
 		MaxCharacters:  maxCharacters,
 		IncludeFormula: toolutil.Bool(arguments, "include_formulas", true),
+		StopAfter:      maxCharacters,
 	}
 	result, err := readDocument(ctx, path, info, options)
 	if err != nil {
@@ -195,13 +200,20 @@ func (t *ReadTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 	details["truncated"] = truncated
 	if len(result.Warnings) > 0 {
 		details["warnings"] = result.Warnings
+		// details 不會送給模型，警告也要寫進內容。
+		content = strings.TrimSuffix(content, "\n") + "\n[warning: " + strings.Join(result.Warnings, "; ") + "]\n"
 	}
-	return domain.ToolExecution{
+	execution := domain.ToolExecution{
 		ToolCallID: invocation.Call.ID,
 		ToolName:   invocation.Call.Name,
 		Content:    content,
 		Details:    details,
-	}, nil
+	}
+	if result.Format == string(formatPDF) && details["extracted_characters"] == 0 {
+		// 沒有文字層的頁面只能看畫面；是否附上由 Harness 依設定決定。
+		execution.DocumentName, execution.Document = pageImages(ctx, path, details)
+	}
+	return execution, nil
 }
 
 func resolveDocument(invocation tools.Invocation, maxDocumentBytes int64) (string, string, os.FileInfo, string) {

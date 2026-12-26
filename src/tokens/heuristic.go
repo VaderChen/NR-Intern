@@ -5,8 +5,13 @@ import (
 	"AgenticService/src/domain"
 	"encoding/json"
 	"math"
+	"sync"
 	"unicode"
 )
+
+// pdfPageTokens 是直接送出的 PDF 每頁的估算值。上游同時提供每頁的文字與畫面；Claude 的說明為文字
+// 1,500～3,000、畫面最多 1,568。取上界，低估會讓請求超出模型的容量。
+const pdfPageTokens = 4_500
 
 // HeuristicCounter 以字元類別加權估算 token 數。
 //
@@ -78,20 +83,33 @@ func (c *HeuristicCounter) EstimateText(text string) int {
 
 func (c *HeuristicCounter) EstimateMessages(messages []domain.Message) int {
 	config := c.normalized()
-	total := 0.0
-	for _, message := range messages {
+	total, exact := 0.0, config.exact()
+	for index := range messages {
+		message := &messages[index]
 		total += float64(config.MessageOverhead)
-		total += config.weight(message.Content)
 		// 不透明加密狀態仍有傳輸／上下文成本，不能繞過長任務壓縮預算。
 		total += float64(message.Continuation.Bytes()) / 4
+		for _, image := range message.Images {
+			if image.PDF() {
+				total += float64(max(1, image.Pages) * pdfPageTokens)
+				continue
+			}
+			// 視覺模型以固定大小的區塊計算；Claude 為 28×28，其他服務也在相近範圍。
+			total += float64(max(1, (image.Width+27)/28) * max(1, (image.Height+27)/28))
+		}
+		if exact {
+			size := MeasureMessage(message)
+			total += float64(config.ToolCallOverhead * len(message.ToolCalls))
+			total += config.sizeWeight(size.Content.Plus(size.Labels).Plus(size.Calls).Plus(size.EmptyArguments))
+			continue
+		}
+		total += config.weight(message.Content)
 		total += config.weight(message.Role)
 		total += config.weight(message.ToolName)
 		for _, call := range message.ToolCalls {
 			total += float64(config.ToolCallOverhead)
 			total += config.weight(call.Name)
-			if encoded, err := json.Marshal(call.Arguments); err == nil {
-				total += config.weight(string(encoded))
-			}
+			total += config.sizeWeight(measureArguments(call))
 		}
 	}
 	return int(math.Ceil(total))
@@ -104,26 +122,83 @@ func (c *HeuristicCounter) EstimateTools(definitions []domain.ToolDefinition) in
 		total += float64(config.ToolDefinitionOverhead)
 		total += config.weight(definition.Name)
 		total += config.weight(definition.Description)
-		if encoded, err := json.Marshal(definition.InputSchema); err == nil {
-			total += config.weight(string(encoded))
-		}
+		total += config.schemaWeight(definition)
 	}
 	return int(math.Ceil(total))
 }
 
-func (c HeuristicCounter) weight(text string) float64 {
-	total := 0.0
-	for _, value := range text {
-		switch {
-		case isCJK(value):
-			total += c.CJKTokensPerRune
-		case value < unicode.MaxASCII:
-			total += c.ASCIITokensPerRune
-		default:
-			total += c.OtherTokensPerRune
+// schemaWeights 記住工具 schema 的估算結果。工具目錄每一步都會估算兩次，內容卻幾乎不變；
+// ContractID 是完整定義的摘要，內容不同就不會沿用。沒有 ContractID 的定義照常計算。
+var schemaWeights struct {
+	sync.Mutex
+	values map[schemaWeightKey]float64
+}
+
+type schemaWeightKey struct {
+	contract          string
+	cjk, ascii, other float64
+}
+
+const maxSchemaWeights = 1_024
+
+func (c HeuristicCounter) schemaWeight(definition domain.ToolDefinition) float64 {
+	key := schemaWeightKey{definition.ContractID, c.CJKTokensPerRune, c.ASCIITokensPerRune, c.OtherTokensPerRune}
+	if key.contract != "" {
+		schemaWeights.Lock()
+		value, known := schemaWeights.values[key]
+		schemaWeights.Unlock()
+		if known {
+			return value
 		}
 	}
-	return total
+	encoded, err := json.Marshal(definition.InputSchema)
+	if err != nil {
+		return 0
+	}
+	value := c.weight(string(encoded))
+	if key.contract != "" {
+		schemaWeights.Lock()
+		if schemaWeights.values == nil || len(schemaWeights.values) >= maxSchemaWeights {
+			schemaWeights.values = map[schemaWeightKey]float64{}
+		}
+		schemaWeights.values[key] = value
+		schemaWeights.Unlock()
+	}
+	return value
+}
+
+// weight 逐字累加權重。每一輪都會重新估算整段歷史，因此權重能以二進位精確表示時
+// （預設值 1、0.25、0.5 都是）改成先分類計數再相乘：這種權重不論怎麼加總都沒有捨入，
+// 結果逐位元相同。其他自訂權重維持原本的累加次序。
+func (c HeuristicCounter) weight(text string) float64 {
+	if !c.exact() {
+		total := 0.0
+		for _, value := range text {
+			switch {
+			case isCJK(value):
+				total += c.CJKTokensPerRune
+			case value < unicode.MaxASCII:
+				total += c.ASCIITokensPerRune
+			default:
+				total += c.OtherTokensPerRune
+			}
+		}
+		return total
+	}
+	return c.sizeWeight(measureText(text, false))
+}
+
+func (c HeuristicCounter) sizeWeight(size domain.TextSize) float64 {
+	return float64(size.ASCII)*c.ASCIITokensPerRune + float64(size.CJK)*c.CJKTokensPerRune + float64(size.Other)*c.OtherTokensPerRune
+}
+
+func (c HeuristicCounter) exact() bool {
+	return exactWeight(c.CJKTokensPerRune) && exactWeight(c.ASCIITokensPerRune) && exactWeight(c.OtherTokensPerRune)
+}
+
+// exactWeight 判斷權重是否為 1/256 的整數倍且大小合理；加總數十億個字元仍可精確表示。
+func exactWeight(value float64) bool {
+	return value <= 1_024 && value*256 == math.Trunc(value*256)
 }
 
 // isCJK 涵蓋中日韓文字與全形標點；這些字元在主流 tokenizer 中

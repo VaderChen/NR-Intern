@@ -58,6 +58,7 @@ func main() {
 	flag.StringVar(&value.workingDir, "working-dir", "", "桌面程式與後端使用的工作目錄")
 	flag.StringVar(&value.startupSignal, "startup-signal", "", "內部啟動畫面就緒訊號檔")
 	flag.Parse()
+	bootstrap.LimitParallelism()
 	if value.workingDir != "" {
 		if err := os.Chdir(value.workingDir); err != nil {
 			fatal(fmt.Errorf("切換工作目錄: %w", err))
@@ -338,12 +339,10 @@ func runBackendChild(value options) {
 	stopContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if value.backendParentPID > 0 {
-		parentLost := make(chan struct{})
-		go watchParentProcess(stopContext.Done(), value.backendParentPID, parentLost)
 		select {
 		case <-stopContext.Done():
-		case <-parentLost:
-			slog.Warn("backend parent process disappeared; shutting down")
+		case <-watchParent(stopContext.Done(), os.Stdin, func() bool { return backendParentAlive(value.backendParentPID) }):
+			slog.Info("desktop console closed; shutting down backend")
 			stop()
 		}
 	} else {

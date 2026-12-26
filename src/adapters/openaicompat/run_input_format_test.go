@@ -122,7 +122,7 @@ func TestCodexRunInputAfterToolResults(t *testing.T) {
 		{Role: "tool", ToolCallID: "call_a", Content: "結果 A"},
 		{Role: "tool", ToolCallID: "call_b", Content: "結果 B"},
 		{Role: "user", Content: "插入：改用表格"},
-	}})
+	}}, nil)
 	shape := make([]string, 0, len(items))
 	for _, item := range items {
 		label := item.Type

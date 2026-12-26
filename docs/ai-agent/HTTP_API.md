@@ -25,6 +25,14 @@ Authorization: Bearer <token>
 
 OpenAI Compatible Provider 可設定 `openai_compatible.use_responses: true`（預設 `false`）。開啟後，`base_url` 為完整 Responses 推論端點，例如 `https://example.com/backend-api/codex/responses`，不附加或替換路徑，保留查詢參數；模型列表另外使用同一 origin（含連接埠）的 `/v1/models`，不帶推論查詢參數。此選項不切換 OAuth，仍使用 API Key。Responses 使用串流及既有取消、重試／工具事件處理，忽略 Chat 專用的 `instruction_role`、`disable_streaming`、`stream_include_usage`、`omit_tool_choice`；關閉後恢復 Chat Completions。切換不會自動修改 URL，請填入對應端點並儲存，再更新模型列表。
 
+使用 `use_claude: true` 時可另外設定 `openai_compatible.defer_tool_loading: true`（預設 `false`），讓之後才需要的工具不改變提示開頭，見 [延後載入](ARCHITECTURE.md#延後載入claude)。其他協定忽略此欄位。
+
+`openai_compatible.fast_mode: true`（預設 `false`）以較高的單價加快模型輸出，只對 `api.anthropic.com` 與 `api.openai.com` 生效，見 [快速模式](DEVELOPMENT.md#快速模式)。
+
+`openai_compatible.message_threads: true`（預設 `false`）讓 Claude 官方端點暫時保留對話，之後只送出新增的訊息，見 [訊息執行緒](DEVELOPMENT.md#訊息執行緒)。
+
+`openai_compatible.web_search: true`（預設 `false`）提供由 Anthropic 執行、另外計費的網路搜尋，只對 Claude 官方端點生效，見 [網路搜尋](DEVELOPMENT.md#網路搜尋)。
+
 | Method | Path | 用途 |
 |---|---|---|
 | GET | `/healthz` | Process health |
@@ -57,6 +65,8 @@ OpenAI Compatible Provider 可設定 `openai_compatible.use_responses: true`（�
 | GET／PUT | `/api/v1/admin/mcp-settings` | 讀取或完整取代 MCP Server 設定 |
 | POST | `/api/v1/admin/mcp-settings/{mcp_id}/test` | 重新連線 MCP Server 並刷新工具清單 |
 | GET | `/api/v1/admin/mcp-settings/{mcp_id}/export` | 匯出單一 MCP Server；使用 `mcpServers` 鍵，預設遮蔽憑證 |
+| GET | `/api/v1/mcp/prompts` | 列出 MCP Server 提供的提示範本 |
+| POST | `/api/v1/mcp/{mcp_id}/prompts/get` | 以參數取得提示範本的文字；不建立訊息也不啟動 Run |
 | POST | `/api/v1/admin/mcp-settings/{mcp_id}/contract` | 解讀契約並寫入共用記憶；工具多時需數分鐘 |
 | GET／PUT | `/api/v1/admin/reverse-proxy` | 讀取或更新 NetPass 反向代理設定 |
 | POST | `/api/v1/admin/reverse-proxy/start` | 接受使用政策後啟動 NetPassClient |
@@ -109,12 +119,15 @@ OpenAI Compatible Provider 可設定 `openai_compatible.use_responses: true`（�
 | PUT | `/api/v1/sessions/{session_id}/plans/order` | 以完整 `plan_ids` 列表調整執行順序 |
 | GET | `/api/v1/sessions/{session_id}/messages` | Transcript messages |
 | POST | `/api/v1/sessions/{session_id}/messages/{message_id}/retract` | 撤回一則尚未固定的使用者訊息並建立重新提問流程 |
-| POST | `/api/v1/sessions/{session_id}/attachments` | 上傳這次對話要使用的附件 |
+| POST | `/api/v1/sessions/{session_id}/fork` | 從某則訊息建立對話分支；詳見[對話分支](#對話分支) |
+| GET | `/api/v1/sessions/{session_id}/runs/{run_id}/file-restore` | 預覽把檔案還原到這個 Run 之前會改動哪些檔案，不寫入 |
+| POST | `/api/v1/sessions/{session_id}/runs/{run_id}/file-restore` | 還原檔案；詳見[還原檔案](#還原檔案) |
+| POST | `/api/v1/sessions/{session_id}/attachments` | 上傳這次對話要使用的附件；其中的 PNG、JPEG、GIF、WebP 會隨訊息送給模型檢視 |
 | GET | `/api/v1/sessions/{session_id}/entries` | 分頁讀取完整 Harness 稽核 entries |
 | GET | `/api/v1/sessions/{session_id}/runs` | Session 的 Runs |
 | POST | `/api/v1/sessions/{session_id}/runs` | 建立非同步 Run，立即回傳 `202` |
 | POST | `/api/v1/sessions/{session_id}/runs:stream` | 建立或取得 Run，並從 sequence 0 回傳 SSE |
-| GET | `/api/v1/runs` | Run 清單，可用 `session_id` 篩選 |
+| GET | `/api/v1/runs` | Run 清單，可用 `session_id` 與 `status`（以逗號分隔）篩選 |
 | GET | `/api/v1/runs/{run_id}` | Run 狀態與結果 |
 | GET | `/api/v1/runs/{run_id}/events` | 重播並持續訂閱 Run SSE 事件 |
 | POST | `/api/v1/runs/{run_id}/cancel` | 取消執行中的 Run |
@@ -142,6 +155,17 @@ Run 的 `usage.by_model` 包含主模型、Context 摘要與備援的實際回�
 
 - Run 的 `usage` 保存該次實際收到的 input／output／total token，以及收尾時依
   `model_prices` 計算的 `estimated_cost_usd`；沒有價格設定時省略成本欄位。
+- `cache_read_tokens`／`cache_write_tokens` 是上游回報的提示快取用量，已包含在 `input_tokens` 內，
+  不可再相加；上游未回報時省略。`model_prices` 設定 `cache_read_per_million`／`cache_write_per_million` 後，
+  成本估算會套用各自的單價；未設定時以一般輸入單價計算，命中率高時會高於實際帳單。
+- `turn.usage` 事件另有 `prompt_prefix`：`status`（`first`／`extended`／`changed`）、`section`、
+  `reused_messages`、`previous_messages`，以及工具清單的 `tools_added`／`tools_removed`／`tools_changed`。
+  只用於說明快取中斷的原因，沒有內容的欄位會省略。
+- `by_model` 的項目帶有 `fast: true` 時，表示上游回報以快速模式執行；同一個模型的兩種速度分開列出。單價不同，
+  需在 `model_prices` 設定 `fast_multiplier`（例如 `2`）才會估算成本，未設定時省略該筆與總成本。
+- `web_searches` 是上游執行並另外計費的網路搜尋次數。需在 `model_prices` 設定 `web_search_per_thousand`（每一千次的 USD，例如 `10`）
+  才會估算成本，未設定時省略該筆與總成本。單則訊息與 `turn.usage` 另有 `request_tokens`：上游執行搜尋時，`input_tokens` 是多次推論的合計，
+  要判斷上下文長度應使用 `request_tokens`；兩者相同時省略。
 - Session 的 `usage` 是所有 Run 的累計，包含 token 總數與依 Provider／Model 分組的
   `by_model`。若任一有用量的 Run 沒有價格，Session 總成本也省略，避免顯示不完整的金額。
 - `model_prices` 位於後端 JSON 設定檔，單價為每百萬 token 的 USD，不能由模型或一般 Run
@@ -154,6 +178,7 @@ Run 的 `usage.by_model` 包含主模型、Context 摘要與備援的實際回�
       "gpt-4o-mini": {
         "input_per_million": 0.15,
         "output_per_million": 0.60,
+        "cache_read_per_million": 0.075,
         "currency": "USD"
       }
     }
@@ -181,6 +206,21 @@ curl -X POST http://127.0.0.1:8787/api/v1/runs/RUN_ID/decision \
 先前沒有執行，原有未知紀錄不會被清除。
 
 `deny` 不會讓 Run 失敗；拒絕理由會寫成 tool observation，讓模型改走其他路徑。
+
+失敗 Run 的 `error.code` 說明原因；`error.message` 保留上游原文：
+
+| `error.code` | 原因 | `retryable` |
+|---|---|---|
+| `provider_auth_failed` | 金鑰無效、未設定或沒有權限 | `true` |
+| `provider_limit_reached` | 額度或流量已達上限 | `true` |
+| `provider_request_rejected` | 模型、參數或端點不被接受 | `true` |
+| `provider_unavailable` | 連不上、逾時或服務中斷 | `true` |
+| `provider_protocol_incompatible` | 有回應但不符合需要的工具協定 | `false` |
+| `server_restarted` | 後端在執行途中重新啟動 | `true` |
+| `agent_run_failed` | 其他或無法判斷的失敗 | `true` |
+
+`retryable=true` 表示可以原訊息建立新的 Run，不代表立即重試就會成功；金鑰、額度與請求被拒需要先修正設定或
+更換模型。系統不會自動重送。`error.code` 可能增加新的值，Client 遇到未知值應比照 `agent_run_failed`。
 
 後端重啟或其他 retryable failure 可建立新的 Run；原 Run 與事件保持不變，新 Run 的
 `metadata.retry_of` 指向來源。網路重送時應重用同一個 `Idempotency-Key`：
@@ -268,6 +308,18 @@ MCP 設定以完整 `servers` 集合更新。每個 Server 支援本機 `stdio` 
 儲存後連線在背景暖機；`POST .../{mcp_id}/test` 會強制重連並刷新工具清單。所有 MCP 工具都先
 進入 Session permission；Server 的 `readOnlyHint` 只有在 `trust_annotations=true` 時才會被採信，
 此時唯讀工具可免逐次人工 Approval，但仍受權限、工具事件與輸出限制。其他工具仍須 Approval。
+
+### MCP 提示範本
+
+`GET /api/v1/mcp/prompts` 列出已啟用且連線正常的 Server 提供的範本（每個 Server 最多 200 個），欄位為 `server_id`、`server_name`、`name`、`title`、
+`description` 與 `arguments`。以 `POST /api/v1/mcp/{mcp_id}/prompts/get` 取得內容：
+
+```json
+{"name": "daily", "arguments": {"line": "A 線"}}
+```
+
+回傳 `{"text": "..."}`。多則訊息以空行相接；含有助理訊息時標示 `User:` 與 `Assistant:`。圖片與音訊只以類型註明。參數錯誤等 Server 的答覆以 400 回傳。
+Console 在輸入框開頭輸入 `/` 時列出範本，把內容放進輸入框，由使用者檢視後自行送出。
 
 ### NetPass 反向代理
 
@@ -502,6 +554,11 @@ curl -X PUT http://127.0.0.1:8787/api/v1/admin/service-settings \
 |---|---|---|
 | `extended_tools` | `false` | 精簡集合已含文件檢視、讀取、建立、轉換；開啟後增加編輯、SSH、記憶等工具，仍受 allowlist 限制 |
 | `tool_retrieval` | `true` | 依需求縮小模型工具目錄，其餘已啟用工具可由 `find_tools` 找回 |
+| `project_documents` | `true` | Project 目錄根層的 `AGENTS.md`（沒有時採用 `CLAUDE.md`）隨對話提供給模型，並列出 `.agents/skills`、`.claude/skills` 中各技能的位置與描述。從下一個 Run 起生效 |
+| `image_input` | `true` | 附加的圖片、`file_read` 讀取的圖片檔與 MCP 工具回傳的圖片會縮小後送給模型；模型不接受時改以文字說明。從下一個 Run 起生效 |
+| `pdf_input` | `false` | 附加的 PDF 與沒有文字層的頁面直接送給模型檢視，一次請求最多 100 頁、12 MB；模型不接受時改以文字說明。從下一個 Run 起生效 |
+| `file_history` | `true` | 內建檔案與文件工具改動檔案前先保存原本的內容，供使用者還原。切換立即生效；關閉後仍可還原先前保存的檔案 |
+| `subtasks` | `false` | 提供 `subtask_run`，讓模型把大量查閱交給獨立的唯讀子任務，只取回結論；用量計入同一個 Run。從下一個 Run 起生效，見[子任務](ARCHITECTURE.md#子任務) |
 | `tool_call_mode` | `native` | 使用原生 `tool_calls`；不支援的 Provider 可切換 `instruction` |
 | `memory_space` | `false` | 即時套用 Agent 記憶准入、去重、Project 優先 scope、較小自動召回視窗與超量整理；仍受既有 memory 設定限制 |
 | `memory_isolated_projects` | `true` | 是否允許新建記憶體隔離專案。關閉只擋新建（回 409），既有隔離專案照常運作與清理 |
@@ -530,9 +587,39 @@ Project、Session、Run、事件、計畫、附件、記憶、通知或 OAuth to
 
 目前僅提供設定包匯出，沒有對應的匯入 API，亦不能以安全備份還原端點匯入。
 
+## 還原檔案
+
+`GET` 列出會改動的檔案，`POST` 實際還原，本文為 `{"include_changed": false}`。範圍是指定的 Run 起由內建檔案與文件工具寫入的檔案，
+包含之後各個 Run；命令與 MCP 工具修改的檔案不在範圍內。回傳 `run_id`、`restore_id`（只有 `POST`）與 `files`，每個檔案包含：
+
+- `path`：絕對路徑；`action`：`restore`（寫回先前的內容）或 `delete`（移除當時新建的檔案）；`reason`：補充說明。
+- `state`：`ready`（可以還原）、`changed`（之後又被改過，需要 `include_changed`）、`unchanged`（已經是還原後的內容）、
+  `unavailable`（沒有保存內容，或不在目前的工作目錄），以及還原後的 `done`、`failed`。
+
+還原前會先保存目前的內容；以 `restore_id` 作為 `run_id` 再呼叫一次即可取消。沒有可還原的檔案時回傳 `404`，
+有排隊或執行中的 Run 時回傳 `409`。
+
+## 對話分支
+
+`POST /api/v1/sessions/{session_id}/fork` 建立一個包含先前內容的新 Session，原本的不受影響，成功時回傳 `201` 與新的 Session。
+本文的欄位都可省略，但必須是 JSON 物件（至少 `{}`）：
+
+- `message_id`：分支包含這則訊息所在的整個 Run 與更早的內容；省略時複製整段對話。
+- `title`：省略時在原標題後加上編號，例如「月報 (2)」。
+
+對話專屬資料夾的檔案會一併複製；計畫、還原檔案的備份、用量、釘選與永久核准不複製。新 Session 的 `metadata.forked_from`
+記錄 `session_id` 與 `message_id`，建立 Session 時自行提供的同名欄位會被移除。
+
+訊息不存在或已撤回時回傳 `404`，有排隊或執行中的 Run 時回傳 `409`，資料夾超過 20,000 個檔案或 512 MB 時回傳 `400`。
+
 ## Harness 稽核 Entries
 
 `GET /api/v1/sessions/{session_id}/entries` 讀取包含 operation、turn 與 tool call 生命週期的完整稽核資料。使用 `after_sequence` 與 `limit` 分頁，`limit` 預設 200、最大 1000；回應會附上 `next_after_sequence` 與 `has_more`。
+
+加上 `view=conversation` 時，只回傳顯示對話所需的內容：`operation_started`、`operation_finished`、
+`messages_retracted` 與 `message`。工具訊息只在成功且產出檔案時保留，並且只帶 `metadata.produced_paths`；
+工具呼叫只帶 ID 與名稱。`limit` 限制的是讀取的紀錄數，因此一頁的 `items` 可能較少、甚至是空的；
+請以 `next_after_sequence` 與 `has_more` 判斷是否繼續。其他 `view` 值回傳 `400`，未指定時內容不變。
 
 分頁現在由儲存層的記憶體位置索引定位，避免每頁載入整份 transcript；API 路徑、游標與回應
 形狀不變。索引不落盤，第一次讀取會建立；不能建立索引時退回掃描，真正的資料損毀仍回報錯誤。
@@ -564,6 +651,9 @@ id: 42
 event: message.delta
 data: {"schema_version":"1.0","id":"evt_xxx","type":"message.delta",...}
 ```
+
+短時間內連續產生的 `message.delta`、`message.thinking_delta` 與 `tool_call.delta` 會合併成較少的事件，Client 應依序串接
+`delta`，不可假設每筆的長度或到達頻率。
 
 SSE 的 `id` 是該 Run 單調遞增的 event sequence，完整事件仍有獨立 `event.id`。事件會先持久化到 `data/ai-agent/runs/events/<run-id>.jsonl`，再送出喚醒通知，因此 Client 離線不會遺失事件，連線中斷也不會取消 Run。
 
@@ -722,6 +812,10 @@ curl -X DELETE 'http://127.0.0.1:8787/api/v1/memories/<id>?reason=不再適用'
 `format=markdown` 產生人類可讀的逐字稿，工具失敗會明確標示，
 因為「工具失敗但對話看起來順利」正是閱讀記錄時最需要看見的事。
 `include_entries=true` 另外附上完整 transcript，供稽核與問題重現使用。
+內容邊讀邊送。開始送出後才發生的讀取或編碼錯誤會直接中斷連線，Client 應視為失敗並重試；`/messages` 也相同。
+
+transcript 的 `tool_finished` 以 `message_id` 指向同批的 `tool` 訊息，不再附上 `result`；較早的紀錄仍有。
+Shell 與 SSH 工具的 `details` 以 `stdout_bytes`／`stderr_bytes` 取代 `stdout`／`stderr`，文字在 `content`。
 
 ## 完成度判定
 

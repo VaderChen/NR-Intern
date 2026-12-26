@@ -46,7 +46,7 @@ func purgeEphemeralProjectSessions(
 		if _, exists := ephemeralProjects[session.ProjectID]; !exists {
 			continue
 		}
-		sessionRuns, err := runs.List(ctx, session.ID)
+		sessionRuns, err := runs.ListStates(ctx, session.ID)
 		if err != nil {
 			return fmt.Errorf("list memory-isolated session runs: %w", err)
 		}

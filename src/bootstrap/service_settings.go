@@ -26,6 +26,13 @@ type storedServiceSettings struct {
 	ToolRetrieval                 *bool   `json:"tool_retrieval,omitempty"`
 	// LegacyMCPToolRetrieval 是 ToolRetrieval 的舊名稱，只讀不寫。
 	LegacyMCPToolRetrieval *bool `json:"mcp_tool_retrieval,omitempty"`
+	// ProjectDocuments、ImageInput 與 FileHistory 只在關閉時寫入：舊版以 DisallowUnknownFields 讀取，多一個欄位就無法啟動。
+	ProjectDocuments *bool `json:"project_documents,omitempty"`
+	ImageInput       *bool `json:"image_input,omitempty"`
+	FileHistory      *bool `json:"file_history,omitempty"`
+	// Subtasks 與 PDFInput 只在開啟時寫入，理由同上。
+	Subtasks               *bool `json:"subtasks,omitempty"`
+	PDFInput               *bool `json:"pdf_input,omitempty"`
 	MemorySpace            *bool `json:"memory_space,omitempty"`
 	MemoryIsolatedProjects *bool `json:"memory_isolated_projects,omitempty"`
 }
@@ -91,6 +98,21 @@ func loadPersistedServiceSettings(config *Config) error {
 	if stored.ToolRetrieval != nil {
 		config.ToolRetrieval = *stored.ToolRetrieval
 	}
+	if stored.ProjectDocuments != nil {
+		config.ProjectDocuments = *stored.ProjectDocuments
+	}
+	if stored.ImageInput != nil {
+		config.ImageInput = *stored.ImageInput
+	}
+	if stored.FileHistory != nil {
+		config.FileHistory = *stored.FileHistory
+	}
+	if stored.PDFInput != nil {
+		config.PDFInput = *stored.PDFInput
+	}
+	if stored.Subtasks != nil {
+		config.Subtasks = *stored.Subtasks
+	}
 	if stored.MemorySpace != nil {
 		config.MemorySpace = *stored.MemorySpace
 	}
@@ -105,7 +127,7 @@ func persistServiceSettings(dataDir string, settings domain.ServiceSettings) err
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return fmt.Errorf("create service settings directory: %w", err)
 	}
-	data, err := json.MarshalIndent(storedServiceSettings{
+	stored := storedServiceSettings{
 		ServiceName:          settings.ServiceName,
 		UILanguage:           settings.UILanguage,
 		NotificationsEnabled: boolPointer(settings.NotificationsEnabled),
@@ -120,7 +142,23 @@ func persistServiceSettings(dataDir string, settings domain.ServiceSettings) err
 		ToolRetrieval:                 boolPointer(settings.ToolRetrieval),
 		MemorySpace:                   boolPointer(settings.MemorySpace),
 		MemoryIsolatedProjects:        boolPointer(settings.MemoryIsolatedProjects),
-	}, "", "  ")
+	}
+	if !settings.ProjectDocuments {
+		stored.ProjectDocuments = boolPointer(false)
+	}
+	if !settings.ImageInput {
+		stored.ImageInput = boolPointer(false)
+	}
+	if !settings.FileHistory {
+		stored.FileHistory = boolPointer(false)
+	}
+	if settings.PDFInput {
+		stored.PDFInput = boolPointer(true)
+	}
+	if settings.Subtasks {
+		stored.Subtasks = boolPointer(true)
+	}
+	data, err := json.MarshalIndent(stored, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode service settings: %w", err)
 	}

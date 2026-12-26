@@ -40,6 +40,11 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 			_, _ = fmt.Fprint(writer, `{"object":"list","data":[{"id":"test-model","object":"model"}]}`)
 			return
 		}
+		if request.Method != http.MethodPost {
+			// 其他視窗查詢同樣不是對話請求；mlx-server 對未知路徑回傳 404。
+			http.NotFound(writer, request)
+			return
+		}
 		var captured capturedRequest
 		_ = json.NewDecoder(request.Body).Decode(&captured)
 		provider.mu.Lock()

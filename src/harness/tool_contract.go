@@ -23,11 +23,7 @@ func refreshedRetriever(previous *toolRetriever, definitions []domain.ToolDefini
 	if previous != nil {
 		previous.mu.Lock()
 		defer previous.mu.Unlock()
-		for name := range previous.revealed {
-			if _, exists := next.known[name]; exists {
-				next.revealed[name] = true
-			}
-		}
+		next.reveal(previous.priority...)
 	}
 	return next
 }

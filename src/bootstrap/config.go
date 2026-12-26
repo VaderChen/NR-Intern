@@ -6,10 +6,10 @@ import (
 	"AgenticService/src/harness"
 	"AgenticService/src/mcpclient"
 	"AgenticService/src/memory"
+	nativeshell "AgenticService/src/tools/native/shell"
 	nativessh "AgenticService/src/tools/native/ssh"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -62,6 +62,8 @@ type Config struct {
 	ModelPrices        map[string]map[string]domain.ModelPrice `json:"model_prices,omitempty"`
 	MCPServers         map[string]mcpclient.ServerConfig       `json:"mcp_servers,omitempty"`
 	SSHProfiles        map[string]nativessh.Profile            `json:"ssh_profiles,omitempty"`
+	// ToolHooks 是工具執行前後的檢查程式，只能寫在設定檔，見 nativeshell.HookConfig。
+	ToolHooks []nativeshell.HookConfig `json:"tool_hooks,omitempty"`
 	// HTTPFetch 是唯一會離開本機的原生工具，因此邊界獨立於其他工具設定，
 	// 且 Enabled 與 AllowPrivateNetworks 可由管理介面即時調整。
 	HTTPFetch HTTPFetchConfig `json:"http_fetch"`
@@ -75,6 +77,18 @@ type Config struct {
 	// LegacyMCPToolRetrieval 是這個開關的舊名稱。設定檔以 DisallowUnknownFields
 	// 解碼，欄位直接改名會讓既有設定檔開不起來，因此保留讀取。
 	LegacyMCPToolRetrieval *bool `json:"mcp_tool_retrieval,omitempty"`
+	// ProjectDocuments 讓 Project 目錄中的 AGENTS.md／CLAUDE.md 與專案技能清單隨對話提供給模型，預設開啟。
+	ProjectDocuments bool `json:"project_documents"`
+	// ImageInput 把使用者附加的圖片與工具讀到的圖片送給模型，預設開啟；模型不支援時自動改以文字說明。
+	ImageInput bool `json:"image_input"`
+	// PDFInput 把使用者附加的 PDF 與沒有文字層的頁面直接送給模型檢視。預設關閉：每頁約需 1,500～4,500 token，
+	// 而且之後每一步都會重新送出；沒有開啟時仍可用文件工具讀取文字。
+	PDFInput bool `json:"pdf_input"`
+	// FileHistory 讓工具改動檔案之前先保存原本的內容，使用者可以在對話中還原，預設開啟。
+	FileHistory bool `json:"file_history"`
+	// Subtasks 提供 subtask_run，讓模型把大量查閱交給獨立的對話，只取回結論。預設關閉：
+	// 工具說明會進入每一次請求，子任務也會另外呼叫模型。
+	Subtasks bool `json:"subtasks"`
 	// MemorySpace 是實驗性的跨對話共同記憶開關，預設關閉。
 	// 開啟後由 memory.Manager 套用准入、去重、專案 scope、召回視窗與淘汰。
 	MemorySpace bool `json:"memory_space"`
@@ -121,15 +135,18 @@ func DefaultConfig() Config {
 			Enabled: true,
 			SizeMB:  DefaultRAMDiskSizeMB,
 		},
-		AllowedTools:           []string{"plan_get", "plan_create", "plan_step_update", "plan_loop_interrupt", "directory_list", "directory_create", "file_read", "file_search", "file_compare", "file_write", "file_edit", "document_inspect", "document_read", "document_compare", "document_validate", "document_fonts", "document_create", "document_edit", "document_convert", "pdf_pages", "document_render", "http_fetch", "shell_exec", "wait_for", "ssh_exec", "ssh_wait", "memory_search", "memory_remember", "memory_forget"},
+		AllowedTools:           []string{"plan_get", "plan_create", "plan_step_update", "plan_loop_interrupt", "directory_list", "directory_create", "file_read", "file_search", "file_compare", "file_write", "file_edit", "document_inspect", "document_read", "document_compare", "document_validate", "document_fonts", "document_create", "document_edit", "document_convert", "pdf_pages", "document_render", "http_fetch", "shell_exec", domain.ShellJobToolName, "wait_for", "ssh_exec", "ssh_wait", "memory_search", "memory_remember", "memory_forget", domain.ToolResultReadName},
 		AllowElevatedTools:     true,
 		MaxTurns:               harness.DefaultMaxTurns,
 		MaxAutonomousToolTurns: harness.DefaultMaxAutonomousToolTurns,
 		// 預設 native：由 Provider 的 tools／tool_calls 欄位傳遞工具，多數推論引擎會以
 		// grammar 約束輸出，比要求模型自行輸出 JSON 指令可靠得多（小型與本機模型尤其明顯）。
 		// Provider 不支援時可在管理介面切回 instruction。
-		ToolCallMode:  string(harness.ToolCallModeNative),
-		ToolRetrieval: true,
+		ToolCallMode:     string(harness.ToolCallModeNative),
+		ToolRetrieval:    true,
+		ProjectDocuments: true,
+		ImageInput:       true,
+		FileHistory:      true,
 		// 預設開啟：這是已經完成的功能，不像回憶空間那樣仍在設計中。
 		MemoryIsolatedProjects: true,
 		MaxCompletionChecks:    harness.DefaultMaxCompletionChecks,
@@ -191,7 +208,11 @@ func DefaultConfig() Config {
 }
 
 // LoadConfig 先載入 JSON，再套用 AI_AGENT_* 環境變數。
-func LoadConfig(path string) (Config, error) {
+func LoadConfig(path string) (Config, error) { return LoadConfigForData(path, "") }
+
+// LoadConfigForData 另外以 dataDir 取代設定的資料目錄；空字串代表不取代。必須在這裡指定：主控台儲存的
+// Provider、MCP 與服務設定位於資料目錄，載入之後才更換會讀到別的目錄，並在重新啟動後遺失已儲存的設定。
+func LoadConfigForData(path, dataDir string) (Config, error) {
 	config := DefaultConfig()
 	path = strings.TrimSpace(path)
 	if path != "" {
@@ -215,6 +236,9 @@ func LoadConfig(path string) (Config, error) {
 		config.LegacyMCPToolRetrieval = nil
 	}
 	applyEnvironment(&config)
+	if dataDir != "" {
+		config.DataDir = dataDir
+	}
 	base := config
 	config.settingsBase = &base
 	if err := loadPersistedServiceSettings(&config); err != nil {
@@ -228,6 +252,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	// 環境變數永遠具有最高優先權；持久化設定不得蓋過部署環境注入的值。
 	applyEnvironment(&config)
+	if dataDir != "" {
+		config.DataDir = dataDir
+	}
 	if err := validateConfig(&config); err != nil {
 		return Config{}, err
 	}
@@ -422,6 +449,11 @@ func validateConfig(config *Config) error {
 	}
 	config.HTTPFetch.AllowedHosts = normalizeHostList(config.HTTPFetch.AllowedHosts)
 	config.HTTPFetch.BlockedHosts = normalizeHostList(config.HTTPFetch.BlockedHosts)
+	for index, hook := range config.ToolHooks {
+		if err := hook.Validate(); err != nil {
+			return fmt.Errorf("tool_hooks[%d]: %w", index, err)
+		}
+	}
 	config.DefaultProviderID = strings.TrimSpace(config.DefaultProviderID)
 	if config.DefaultProviderID == "" || len(config.Providers) == 0 {
 		return fmt.Errorf("default_provider_id and providers are required")
@@ -502,11 +534,18 @@ func validateConfig(config *Config) error {
 			if model == "" {
 				return fmt.Errorf("model_prices.%s model is required", providerID)
 			}
-			if math.IsNaN(price.InputPerMillion) || math.IsInf(price.InputPerMillion, 0) || price.InputPerMillion < 0 || price.InputPerMillion > 1_000_000 {
-				return fmt.Errorf("model_prices.%s.%s input_per_million must be between 0 and 1000000", providerID, model)
-			}
-			if math.IsNaN(price.OutputPerMillion) || math.IsInf(price.OutputPerMillion, 0) || price.OutputPerMillion < 0 || price.OutputPerMillion > 1_000_000 {
-				return fmt.Errorf("model_prices.%s.%s output_per_million must be between 0 and 1000000", providerID, model)
+			for _, rate := range []struct {
+				name  string
+				value *float64
+			}{
+				{"input_per_million", &price.InputPerMillion}, {"output_per_million", &price.OutputPerMillion},
+				{"cache_read_per_million", price.CacheReadPerMillion}, {"cache_write_per_million", price.CacheWritePerMillion},
+				{"fast_multiplier", &price.FastMultiplier}, {"web_search_per_thousand", price.WebSearchPerThousand},
+			} {
+				// 比較式寫成正向，NaN 也會被拒絕。
+				if rate.value != nil && !(*rate.value >= 0 && *rate.value <= 1_000_000) {
+					return fmt.Errorf("model_prices.%s.%s %s must be between 0 and 1000000", providerID, model, rate.name)
+				}
 			}
 			currency := strings.ToUpper(strings.TrimSpace(price.Currency))
 			if currency == "" {
@@ -566,6 +605,8 @@ func validateConfig(config *Config) error {
 // 這一輪相關的工具），沒有必要再用「拿掉能力」來換。
 var LeanToolNames = []string{
 	"shell_exec",
+	// 沒有它，背景命令啟動後就無法讀取輸出或停止。
+	domain.ShellJobToolName,
 	// ask_user 屬於精簡集合：中途需要使用者決定是基本互動，不是進階能力，
 	// 而且 schema 很小。放進擴充集合等於預設關掉它，功能就等於不存在。
 	"ask_user",
@@ -585,6 +626,8 @@ var LeanToolNames = []string{
 	// 煞車就是它，關掉它等於「可以隨時打斷」這件事不成立，而 LOOP 還是會
 	// 一輪一輪把預算花完。schema 也只有兩個字串欄位，不構成成本。
 	"plan_loop_interrupt",
+	// 只讀同一對話已取得的結果，沒有它，過長的結果就只能重新執行原工具。
+	domain.ToolResultReadName,
 }
 
 // EffectiveAllowedTools 依「擴充工具集」開關計算本次實際公開的原生工具集合。

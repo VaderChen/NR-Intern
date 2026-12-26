@@ -22,6 +22,16 @@ type ServiceSettings struct {
 	// 工具與 MCP 工具都適用；其餘工具仍可由模型以 find_tools 取回後呼叫，沒有
 	// 任何工具被停用。關閉後整份目錄會進入每一次請求。
 	ToolRetrieval bool `json:"tool_retrieval"`
+	// ProjectDocuments 開啟時，Project 目錄中的 AGENTS.md（沒有時採用 CLAUDE.md）與專案技能清單會隨對話提供給模型。
+	ProjectDocuments bool `json:"project_documents"`
+	// ImageInput 開啟時，使用者附加的圖片與工具讀到的圖片會送給模型；模型不接受時改以文字說明。
+	ImageInput bool `json:"image_input"`
+	// PDFInput 開啟時，使用者附加的 PDF 與沒有文字層的頁面會直接送給模型；模型不接受時改以文字說明。
+	PDFInput bool `json:"pdf_input"`
+	// FileHistory 開啟時，工具改動檔案之前先保存原本的內容，使用者可以在對話中還原。
+	FileHistory bool `json:"file_history"`
+	// Subtasks 開啟時，模型可以把大量查閱交給獨立的唯讀子任務，只取回結論。
+	Subtasks bool `json:"subtasks"`
 	// MemorySpace 是實驗性功能：跨對話的共同記憶。開啟後套用准入過濾、去重、
 	// 專案 scope、召回視窗與淘汰；關閉時維持既有長期記憶行為。
 	// 機制說明見 docs/ai-agent/MEMORY_SPACE.md。
@@ -56,6 +66,11 @@ type UpdateServiceSettingsInput struct {
 	ExtendedTools                 *bool   `json:"extended_tools,omitempty"`
 	ToolCallMode                  *string `json:"tool_call_mode,omitempty"`
 	ToolRetrieval                 *bool   `json:"tool_retrieval,omitempty"`
+	ProjectDocuments              *bool   `json:"project_documents,omitempty"`
+	ImageInput                    *bool   `json:"image_input,omitempty"`
+	PDFInput                      *bool   `json:"pdf_input,omitempty"`
+	FileHistory                   *bool   `json:"file_history,omitempty"`
+	Subtasks                      *bool   `json:"subtasks,omitempty"`
 	MemorySpace                   *bool   `json:"memory_space,omitempty"`
 	MemoryIsolatedProjects        *bool   `json:"memory_isolated_projects,omitempty"`
 }

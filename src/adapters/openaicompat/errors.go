@@ -1,25 +1,76 @@
 package openaicompat
 
 import (
+	"AgenticService/src/domain"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type ProviderError struct {
-	Operation       string
-	StatusCode      int
-	Code            string
+	Param      string
+	Operation  string
+	StatusCode int
+	Code       string
+	// DetailCode 是 Claude 另外提供的細部錯誤碼（error.details.error_code）。
+	DetailCode      string
 	Message         string
 	RequestID       string
 	ClientRequestID string
 	Retryable       bool
 	Cause           error
+}
+
+// 僅採用拒收錯誤中明確回報的容量。部分相容上游使用成功的 HTTP 連線傳送錯誤封包。
+var contextLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)exceeds the available context size\s*\((\d+) tokens\)`),
+	regexp.MustCompile(`(?i)maximum context length is\s+(\d+) tokens`),
+	regexp.MustCompile(`(?i)prompt is too long:.*>\s*(\d+) maximum`),
+}
+
+func (e *ProviderError) ContextWindowLimit() int {
+	if e == nil {
+		return 0
+	}
+	if status := e.status(); status != 400 && status != 413 {
+		return 0
+	}
+	for _, pattern := range contextLimitPatterns {
+		if match := pattern.FindStringSubmatch(e.Message); len(match) == 2 {
+			limit, err := strconv.Atoi(match[1])
+			if err == nil && limit > 0 && limit <= 100_000_000 {
+				return limit
+			}
+		}
+	}
+	return 0
+}
+
+// RequestRejected 代表上游收到請求後拒絕其內容；認證、額度與暫時性錯誤不算。
+func (e *ProviderError) RequestRejected() bool {
+	if e == nil {
+		return false
+	}
+	switch e.status() {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+// status 是上游的狀態碼；部分相容上游以成功的連線傳送錯誤封包，狀態只在 code 欄位。
+func (e *ProviderError) status() int {
+	if e.StatusCode != 0 {
+		return e.StatusCode
+	}
+	status, _ := strconv.Atoi(e.Code)
+	return status
 }
 
 func (e *ProviderError) Error() string {
@@ -48,6 +99,9 @@ func (e *ProviderError) Error() string {
 	return strings.Join(parts, ": ")
 }
 
+// TemporaryProviderFailure 回報同一個請求稍後重送是否可能成功。
+func (e *ProviderError) TemporaryProviderFailure() bool { return e != nil && e.Retryable }
+
 func (e *ProviderError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -55,13 +109,82 @@ func (e *ProviderError) Unwrap() error {
 	return e.Cause
 }
 
+// ProviderFailureKind 依狀態碼與上游錯誤碼判斷失敗原因。
+//
+// 上游常以通用的 invalid_request_error 搭配 401 或 429，因此明確的狀態碼優先；
+// 成功連線後才在串流中回報的錯誤沒有狀態碼，改看錯誤碼。
+func (e *ProviderError) ProviderFailureKind() string {
+	if e == nil {
+		return ""
+	}
+	code := strings.ToLower(strings.TrimSpace(e.Code))
+	status := e.StatusCode
+	if status == 0 {
+		status, _ = strconv.Atoi(code)
+	}
+	switch code {
+	case "insufficient_quota", "usage_limit_reached", "billing_error":
+		return domain.ProviderLimitReached
+	}
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return domain.ProviderAuthFailed
+	case status == http.StatusPaymentRequired || status == http.StatusTooManyRequests:
+		return domain.ProviderLimitReached
+	case status == http.StatusRequestTimeout || status >= 500:
+		return domain.ProviderUnavailable
+	case status >= 400:
+		return domain.ProviderRequestRejected
+	}
+	switch code {
+	case "invalid_api_key", "authentication_error", "permission_denied", "permission_error":
+		return domain.ProviderAuthFailed
+	case "rate_limit_exceeded", "rate_limit_error":
+		return domain.ProviderLimitReached
+	case "invalid_request_error", "not_found_error":
+		return domain.ProviderRequestRejected
+	case "response.incomplete":
+		// 上游有正常運作，只是輸出提早結束；不能說成服務中斷。
+		return ""
+	}
+	switch {
+	case e.Operation == "authorization" || strings.HasSuffix(e.Operation, " authorization"):
+		return domain.ProviderAuthFailed
+	case e.Retryable:
+		return domain.ProviderUnavailable
+	}
+	return ""
+}
+
 type apiErrorEnvelope struct {
 	Error struct {
-		Message string          `json:"message"`
-		Type    string          `json:"type"`
-		Code    json.RawMessage `json:"code"`
-		Param   string          `json:"param"`
+		apiChunkError
+		Param   string `json:"param"`
+		Details struct {
+			ErrorCode string `json:"error_code"`
+		} `json:"details"`
 	} `json:"error"`
+}
+
+// 錯誤碼可能是字串、數字或 null。保留數字原文，避免浮點轉換丟失精度。
+func (e apiChunkError) code() string {
+	if len(e.Code) > 0 {
+		switch e.Code[0] {
+		case '"':
+			var code string
+			if json.Unmarshal(e.Code, &code) == nil {
+				return firstText(code, e.Type)
+			}
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			return string(e.Code)
+		}
+	}
+	return strings.TrimSpace(e.Type)
+}
+
+func (e apiChunkError) providerError(operation, requestID, clientRequestID string) *ProviderError {
+	code := e.code()
+	return &ProviderError{Operation: operation, Code: code, Message: e.Message, RequestID: requestID, ClientRequestID: clientRequestID, Retryable: retryableStreamError(code, e.Message, e.Type)}
 }
 
 // JSON 在事件中途截斷可以重試；完整但格式錯誤的事件不因重送而恢復。
@@ -77,10 +200,6 @@ func providerHTTPError(response *http.Response, clientRequestID string) (*Provid
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 256*1024))
 	envelope := apiErrorEnvelope{}
 	_ = json.Unmarshal(data, &envelope)
-	code := strings.Trim(string(envelope.Error.Code), `"`)
-	if code == "null" {
-		code = ""
-	}
 	message := strings.TrimSpace(envelope.Error.Message)
 	if message == "" {
 		message = strings.TrimSpace(string(data))
@@ -93,8 +212,10 @@ func providerHTTPError(response *http.Response, clientRequestID string) (*Provid
 	}
 	return &ProviderError{
 		Operation:       "HTTP request",
+		Param:           envelope.Error.Param,
 		StatusCode:      response.StatusCode,
-		Code:            firstText(code, envelope.Error.Type),
+		Code:            envelope.Error.code(),
+		DetailCode:      envelope.Error.Details.ErrorCode,
 		Message:         message,
 		RequestID:       strings.TrimSpace(response.Header.Get("X-Request-ID")),
 		ClientRequestID: clientRequestID,
@@ -103,12 +224,22 @@ func providerHTTPError(response *http.Response, clientRequestID string) (*Provid
 }
 
 // 僅對錯誤封包使用文字判斷，不能把正常回答中的「過載」當成失敗。
-func retryableStreamError(code, message string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "server_error", "internal_server_error", "overloaded_error", "rate_limit_exceeded", "rate_limit_error", "service_unavailable":
+func retryableStreamError(code, message string, errorTypes ...string) bool {
+	// 明確的永久錯誤優先，例如 code=429 但 type=insufficient_quota。
+	temporary := false
+	for _, value := range append(errorTypes, code) {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "invalid_api_key", "authentication_error", "permission_denied", "insufficient_quota", "invalid_request_error":
+			return false
+		case "server_error", "internal_server_error", "overloaded_error", "rate_limit_exceeded", "rate_limit_error", "service_unavailable":
+			temporary = true
+		}
+	}
+	if status, err := strconv.Atoi(code); err == nil && status >= 400 && status <= 599 {
+		return retryableStatus(status)
+	}
+	if temporary {
 		return true
-	case "invalid_api_key", "authentication_error", "permission_denied", "insufficient_quota", "invalid_request_error":
-		return false
 	}
 	text := strings.ToLower(message)
 	// 上游自己說可以重試就照做——那是它對這次失敗性質的宣告，比我們從訊息
@@ -170,10 +301,12 @@ func (s *proxyTerminalState) failure(requestID, clientRequestID string) error {
 	return proxyTerminalError(s.model, s.id, message, requestID, clientRequestID)
 }
 
+// 529 是上游過載；520–524 是代理服務連不上或等不到後方伺服器，與 502、504 相同。各種協定都可能經由同樣的代理。
 func retryableStatus(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests,
-		http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524, 529:
 		return true
 	default:
 		return false

@@ -10,7 +10,7 @@ NR-Intern is a desktop AI agent written in Go. It keeps working from the current
 
 - Extensible provider routing for OpenAI-compatible Chat Completions, custom Responses endpoints, OpenAI Codex Responses authenticated through ChatGPT/Codex OAuth, and native Claude Platform Messages API. When a Codex account has usage-limit reset credits, they can be redeemed from the provider settings; the confirmation shows how many remain and when the next one expires.
 - A `Workspace → Project → Session` hierarchy with per-conversation provider and model selection.
-- Standing instructions on workspaces and projects: write the working rules once and every conversation and schedule carries them.
+- Standing instructions on workspaces and projects: write the working rules once and every conversation and schedule carries them. `AGENTS.md` / `CLAUDE.md` in a project directory is also provided to the model automatically. Skills (`SKILL.md`) in `.agents/skills` and `.claude/skills` are listed by description and read in full only when needed. One setting turns both off.
 - Multiple ordered work plans with drag-and-drop ordering, step states, and tool-backed evidence.
 - Configurable Thinking levels; lock plans for sequential work or unlock them to switch between unfinished plans. Different sessions can work concurrently.
 - A standalone schedule section: each schedule carries its own recurrence and sandbox, and starts a new conversation on time.
@@ -30,7 +30,7 @@ NR-Intern is a desktop AI agent written in Go. It keeps working from the current
 - Indexed paging for long conversations, question previews, and section navigation. Cumulative usage uses K/M notation with exact values on hover.
 - Bounded, cancellable waiting with `wait_for`, plus `ssh_wait` polling for read-only remote checks so deployments are confirmed by bytes, SHA-256, or service readiness instead of an early upload return.
 - `http_fetch` reads external resources: HTML becomes plain text, localhost and private addresses are allowed by default, and the whole tool can be switched off from system settings.
-- A built-in MCP client connects to local stdio, legacy SSE, or remote Streamable HTTP servers and places their tools under the same permission and approval flow.
+- A built-in MCP client connects to local stdio, legacy SSE, or remote Streamable HTTP servers and places their tools under the same permission and approval flow. The model can also read the resources a server provides. Prompts provided by a server are yours to choose: type `/` at the start of the message box, pick one, and review it before sending.
 - An optional NetPass reverse proxy can expose the backend API without publishing the desktop control UI.
 - Provider enablement, model discovery, tool permissions, and audit records.
 - Light and dark appearance with Auto, Traditional Chinese, English, Japanese, and Korean interfaces.
@@ -38,11 +38,21 @@ NR-Intern is a desktop AI agent written in Go. It keeps working from the current
 - On macOS, a status item is installed at startup. The UI can be hidden while work continues, then restored from the menu or by launching the app again.
 - On Windows, a Tray Icon is installed at startup. Left-click restores the UI and the context menu can open NR-Intern or exit it, including when the UI uses the browser fallback.
 - A device-local memo pad is available from the sidebar for notes that should not be sent to the agent.
+- Before the agent changes a file with its built-in file and document tools, the original content is saved. “Restore files” below an answer returns the files to their state before that run, and the restore can be undone. Files changed by commands or MCP tools are not covered. The feature can be turned off in the tool settings.
+- You can branch a conversation from any answer and continue in a different direction without affecting the original. Files in the conversation’s own folder are copied; project folders are shared between conversations and are not copied.
+- When many files need to be read, the agent can hand the reading to separate subtasks and take back only the conclusions. Subtasks are read-only and up to 3 run at a time. The feature is off by default and can be turned on in the tool settings; it is not recommended for local models that handle one conversation at a time.
+- With the official Claude or OpenAI API, “Fast mode” in the provider settings speeds up answer output. It usually costs at least twice the standard price, so it is off by default. When the model does not support it or its limit is reached, standard speed is used automatically.
+- With the official Claude API, “Upload only new messages” in the provider settings avoids re-uploading the whole conversation at every step. Anthropic then keeps the conversation in memory for up to one hour, so it is off by default.
+- With the official Claude API, “Web search” lets answers use current web content with source links. Anthropic bills each search separately, so it is off by default.
+- The backend configuration file can name check programs that run before and after tools, for example to forbid certain commands or to check formatting after a file is written. If a check before a tool objects or does not finish normally, the tool is not run. A check can also run before the agent finishes, for example to send it back to work while tests are failing. See [check programs](docs/ai-agent/ARCHITECTURE.md#工具執行前後的檢查程式) (Traditional Chinese).
+- Attached images are shown directly to models that support images, as are image files the agent reads and images returned by MCP tools. Images are resized first and camera metadata is removed from photos. Models without image support receive a text note instead, and the feature can be turned off in the tool settings.
+- “Let the model view PDFs directly” in the tool settings shows the model attached PDFs and scanned pages as they look. It is off by default because every page adds usage; without it, the agent can still read the text of a PDF.
+- Long builds, tests, and development servers can run in the background while the agent keeps working, reads their output, or waits for a ready message. They are stopped automatically when the run ends.
 - Screen capture is available beside the conversation input. On macOS it opens the system region capture and an editor for rectangles, lines, and text; copying or closing the editor updates the clipboard with the edited image. Windows opens the system snipping interface.
 
 The interface language controls only the UI and an uncustomized default name. The agent infers the user's preferred language from the current message, recent conversation, and explicit preferences.
 
-Latest update: **1.26.1111 build 1702** adds manual insertion of queued text, preserves returned messages after stopping, allows model and Thinking changes at the next turn, and fixes the macOS startup splash. See the [release notes (Traditional Chinese)](docs/ai-agent/CHANGELOG.md) for validation and upgrade limits.
+Latest update: **1.26.1226 build 1900** cuts CPU and memory use, shortens multi-step tasks, and raises the prompt cache hit rate. It adds file restore, conversation branches, background commands, image input, project instructions and skills, check programs, and MCP resources and prompts. Figures come from synthetic tasks with a simulated provider. See the [release notes (Traditional Chinese)](docs/ai-agent/CHANGELOG.md) for validation and upgrade limits.
 
 ## Getting started
 

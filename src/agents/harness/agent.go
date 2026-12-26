@@ -8,6 +8,8 @@ import (
 	"AgenticService/src/ports"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +67,38 @@ func (a *Agent) SetToolRetrieval(enabled bool) {
 	a.runner.SetToolRetrieval(enabled)
 }
 
+// SetProjectDocuments 供管理介面即時切換是否提供專案說明檔。
+func (a *Agent) SetProjectDocuments(enabled bool) {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.SetProjectDocuments(enabled)
+}
+
+// SetSubtasks 供管理介面即時切換是否提供子任務。
+func (a *Agent) SetSubtasks(enabled bool) {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.SetSubtasks(enabled)
+}
+
+// SetImageInput 供管理介面即時切換是否把圖片送給模型。
+func (a *Agent) SetImageInput(enabled bool) {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.SetImageInput(enabled)
+}
+
+// SetPDFInput 供管理介面即時切換是否把 PDF 直接送給模型。
+func (a *Agent) SetPDFInput(enabled bool) {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.SetPDFInput(enabled)
+}
+
 func (a *Agent) CreateSession(ctx context.Context, input domain.CreateSessionInput) (domain.Session, error) {
 	thinkingMode, err := domain.NormalizeThinkingMode(input.ThinkingMode)
 	if err != nil {
@@ -72,6 +106,46 @@ func (a *Agent) CreateSession(ctx context.Context, input domain.CreateSessionInp
 	}
 	input.ThinkingMode = thinkingMode
 	return a.sessions.Create(ctx, a.descriptor.ID, input)
+}
+
+var _ ports.SessionForkEngine = (*Agent)(nil)
+
+// ForkSession 從指定訊息所在的工作結束處建立新的對話，沿用來源目前的模型與設定。
+//
+// 不沿用的部分：永久核准必須由新對話自己的核准流程開啟；排程的目錄範圍只屬於排程執行的對話。
+func (a *Agent) ForkSession(ctx context.Context, sessionID string, input domain.ForkSessionInput) (domain.Session, error) {
+	source, err := a.GetSession(ctx, sessionID)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	forker, ok := a.sessions.(ports.SessionForker)
+	if !ok {
+		return domain.Session{}, fmt.Errorf("%w: the session store cannot fork sessions", domain.ErrInvalidInput)
+	}
+	messageID := strings.TrimSpace(input.MessageID)
+	if messageID != "" {
+		messages, err := a.sessions.ListMessages(ctx, sessionID)
+		if err != nil {
+			return domain.Session{}, err
+		}
+		// 已撤回的訊息仍在紀錄中，但不再屬於對話。
+		if !slices.ContainsFunc(messages, func(message domain.Message) bool { return message.ID == messageID }) {
+			return domain.Session{}, fmt.Errorf("%w: message %q is not part of this session", domain.ErrNotFound, messageID)
+		}
+	}
+	metadata := maps.Clone(source.Metadata)
+	for _, key := range []string{"workspace_root", "sandbox_roots", "schedule_id", "schedule_name"} {
+		delete(metadata, key)
+	}
+	session, err := forker.Fork(ctx, source.ID, messageID, domain.CreateSessionInput{
+		Title: strings.TrimSpace(input.Title), WorkspaceID: source.WorkspaceID, ProjectID: source.ProjectID, ProviderID: source.ProviderID, Model: source.Model,
+		ThinkingMode: source.ThinkingMode, LockPlans: source.LockPlans, PermissionProfile: source.PermissionProfile, Metadata: metadata,
+	})
+	if err != nil {
+		return domain.Session{}, err
+	}
+	a.runner.ForkConversation(ctx, source.ID, session)
+	return session, nil
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]domain.Session, error) {
@@ -242,12 +316,47 @@ func (a *Agent) ListEntries(ctx context.Context, sessionID string) ([]domain.Ses
 	return a.sessions.ListEntries(ctx, sessionID)
 }
 
+var _ ports.TranscriptVisitor = (*Agent)(nil)
+
+// VisitMessages 逐筆走訪仍屬於對話的訊息，不必把整段對話留在記憶體。
+func (a *Agent) VisitMessages(ctx context.Context, sessionID, containing string, visit func(domain.Message) error) error {
+	if _, err := a.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return ports.VisitMessages(ctx, a.sessions, sessionID, containing, visit)
+}
+
+// VisitEntries 逐筆走訪完整紀錄。
+func (a *Agent) VisitEntries(ctx context.Context, sessionID string, visit func(domain.SessionEntry) error) error {
+	if _, err := a.GetSession(ctx, sessionID); err != nil {
+		return err
+	}
+	return ports.VisitEntries(ctx, a.sessions, sessionID, visit)
+}
+
 // ListEntriesPage 讓分頁在儲存層生效，而不是全部載入後再切一頁。
 func (a *Agent) ListEntriesPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, bool, error) {
 	if _, err := a.GetSession(ctx, sessionID); err != nil {
 		return nil, false, err
 	}
 	return a.sessions.ListEntriesPage(ctx, sessionID, afterSequence, limit)
+}
+
+func (a *Agent) ListConversationPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, int64, bool, error) {
+	if _, err := a.GetSession(ctx, sessionID); err != nil {
+		return nil, afterSequence, false, err
+	}
+	if reader, ok := a.sessions.(ports.ConversationEntryReader); ok {
+		return reader.ListConversationPage(ctx, sessionID, afterSequence, limit)
+	}
+	entries, hasMore, err := a.sessions.ListEntriesPage(ctx, sessionID, afterSequence, limit)
+	if err != nil {
+		return nil, afterSequence, false, err
+	}
+	if len(entries) > 0 {
+		afterSequence = entries[len(entries)-1].Sequence
+	}
+	return domain.ConversationEntries(entries), afterSequence, hasMore, nil
 }
 
 func (a *Agent) Run(ctx context.Context, input domain.RunInput, emit ports.AgentEventSink) (domain.RunResult, error) {

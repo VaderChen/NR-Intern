@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,9 @@ import (
 )
 
 var ErrExternalBackend = errors.New("backend is not owned by desktop")
+
+// LinkMarker 是啟動後立即寫入後端標準輸入的內容，讓後端確認另一端是桌面程式。之後關閉標準輸入代表要求停止。
+const LinkMarker = 'L'
 
 type Config struct {
 	BackendURL     string
@@ -43,6 +47,7 @@ type Supervisor struct {
 
 	mu        sync.Mutex
 	command   *exec.Cmd
+	link      io.WriteCloser
 	done      chan error
 	startedAt *time.Time
 	lastError string
@@ -94,14 +99,21 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	}
 	command.Stdout = s.logs
 	command.Stderr = s.logs
+	link, err := command.StdinPipe()
+	if err != nil {
+		s.setStartFailure(err)
+		return fmt.Errorf("connect backend: %w", err)
+	}
 	if err := command.Start(); err != nil {
 		s.setStartFailure(err)
 		return fmt.Errorf("start backend: %w", err)
 	}
+	_, _ = link.Write([]byte{LinkMarker}) // 後端已結束時由 wait 回報。
 	now := time.Now().UTC()
 	done := make(chan error, 1)
 	s.mu.Lock()
 	s.command = command
+	s.link = link
 	s.done = done
 	s.startedAt = &now
 	s.starting = false
@@ -134,6 +146,7 @@ func (s *Supervisor) Start(ctx context.Context) error {
 func (s *Supervisor) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	command := s.command
+	link := s.link
 	done := s.done
 	s.mu.Unlock()
 	if command == nil || command.Process == nil {
@@ -142,6 +155,8 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 		}
 		return nil
 	}
+	// Windows 無法送出中斷訊號，由關閉標準輸入通知；獨立的後端執行檔則只認得訊號。
+	_ = link.Close()
 	_ = command.Process.Signal(os.Interrupt)
 	timer := time.NewTimer(s.config.StopTimeout)
 	defer timer.Stop()
@@ -197,11 +212,10 @@ func (s *Supervisor) BackendURL() string { return s.config.BackendURL }
 
 func (s *Supervisor) wait(command *exec.Cmd, done chan error) {
 	err := command.Wait()
-	done <- err
-	close(done)
 	s.mu.Lock()
 	if s.command == command {
 		s.command = nil
+		s.link = nil
 		s.done = nil
 		s.startedAt = nil
 		if err != nil {
@@ -209,6 +223,9 @@ func (s *Supervisor) wait(command *exec.Cmd, done chan error) {
 		}
 	}
 	s.mu.Unlock()
+	// 狀態清除後才通知：Stop 返回後立即再次啟動時，不會誤認後端仍在執行。
+	done <- err
+	close(done)
 }
 
 func (s *Supervisor) healthy(ctx context.Context) bool {

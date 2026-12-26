@@ -86,7 +86,7 @@ func (m *Model) ListModels(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode OpenAI-compatible model catalog: %w", err)
 	}
-	m.replaceReportedModelLimits(limits)
+	m.replaceReportedModelLimits(m.addLocalModelLimits(ctx, models, limits))
 	return models, nil
 }
 
@@ -222,13 +222,16 @@ func decodeModelCatalog(data []byte) ([]string, map[string]ModelLimits, error) {
 		var id string
 		if err := json.Unmarshal(entry, &id); err != nil {
 			var value struct {
-				ID              string `json:"id"`
-				Name            string `json:"name"`
-				ContextWindow   int    `json:"context_window,omitempty"`
-				ContextLength   int    `json:"context_length,omitempty"`
-				MaxModelLength  int    `json:"max_model_len,omitempty"`
-				MaxInputTokens  int    `json:"max_input_tokens,omitempty"`
-				MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
+				ID              string          `json:"id"`
+				Name            string          `json:"name"`
+				ContextWindow   int             `json:"context_window,omitempty"`
+				ContextLength   int             `json:"context_length,omitempty"`
+				MaxModelLength  int             `json:"max_model_len,omitempty"`
+				Meta            json.RawMessage `json:"meta"`
+				MaxInputTokens  int             `json:"max_input_tokens,omitempty"`
+				MaxContext      int             `json:"max_context_length,omitempty"`
+				State           string          `json:"state,omitempty"`
+				MaxOutputTokens int             `json:"max_output_tokens,omitempty"`
 			}
 			if err := json.Unmarshal(entry, &value); err != nil {
 				continue
@@ -237,7 +240,19 @@ func decodeModelCatalog(data []byte) ([]string, map[string]ModelLimits, error) {
 			if strings.TrimSpace(id) == "" {
 				id = value.Name
 			}
-			contextWindow := firstPositive(value.ContextWindow, value.ContextLength, value.MaxModelLength, value.MaxInputTokens)
+			// 相容目錄可能同時列出訓練容量和目前載入容量。只採用執行中的 n_ctx。
+			// meta 是選用擴充；格式無法辨識時仍保留原本的模型與頂層限制。
+			var runtimeMeta struct {
+				ContextWindow int `json:"n_ctx"`
+			}
+			if len(value.Meta) != 0 {
+				_ = json.Unmarshal(value.Meta, &runtimeMeta)
+			}
+			if value.State != "" {
+				// 標示載入狀態的是本機伺服器，此欄位是模型支援的上限，不是目前載入的視窗。
+				value.MaxContext = 0
+			}
+			contextWindow := firstPositive(runtimeMeta.ContextWindow, value.ContextWindow, value.ContextLength, value.MaxModelLength, value.MaxInputTokens, value.MaxContext)
 			if normalizedID := strings.TrimSpace(id); normalizedID != "" && (contextWindow > 0 || value.MaxOutputTokens > 0) {
 				limits[normalizedID] = ModelLimits{ContextWindow: contextWindow, MaxOutputTokens: value.MaxOutputTokens}
 			}

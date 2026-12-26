@@ -64,7 +64,8 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 		return fileFailure(invocation.Call, err.Error()), nil
 	}
 	replacements := 1
-	data, updatedData, err := toolutil.AtomicUpdateFile(path, t.MaxFileBytes, func(data []byte) ([]byte, error) {
+	note := ""
+	data, updatedData, err := toolutil.AtomicUpdateFile(path, t.MaxFileBytes, invocation.BeforeWrite, func(data []byte) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -79,8 +80,17 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 		}
 		content := string(data)
 		occurrences := strings.Count(content, oldText)
+		if occurrences == 0 && strings.Contains(content, "\r\n") && strings.Contains(oldText, "\n") {
+			// file_read 不顯示 CR，模型無從得知檔案使用 CRLF；沿用檔案的換行，避免跨行編輯必定失敗。
+			crlf := strings.NewReplacer("\r\n", "\r\n", "\n", "\r\n")
+			if converted := crlf.Replace(oldText); strings.Contains(content, converted) {
+				oldText, newText = converted, crlf.Replace(newText)
+				occurrences = strings.Count(content, oldText)
+				note = "；檔案使用 CRLF 換行，已沿用"
+			}
+		}
 		if occurrences == 0 {
-			return nil, fmt.Errorf("old_text was not found; file was not changed")
+			return nil, fmt.Errorf("old_text was not found; file was not changed. %s", missingTextHint(content, oldText))
 		}
 		if toolutil.Bool(invocation.Call.Arguments, "replace_all", false) {
 			replacements = occurrences
@@ -94,7 +104,12 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 		if growth := len(newText) - len(oldText); growth > 0 && replacements > (t.MaxFileBytes-len(content))/growth {
 			return nil, fmt.Errorf("edited file would exceed %d bytes", t.MaxFileBytes)
 		}
-		return []byte(strings.Replace(content, oldText, newText, replacements)), nil
+		updated := strings.Replace(content, oldText, newText, replacements)
+		if replacements < occurrences {
+			start := strings.Index(content, oldText) + len(newText)
+			note += "\n" + otherOccurrences(updated, oldText, start, occurrences-replacements)
+		}
+		return []byte(updated), nil
 	})
 	if err != nil {
 		return fileFailure(invocation.Call, err.Error()), nil
@@ -109,7 +124,7 @@ func (t *EditTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 	return domain.ToolExecution{
 		ToolCallID: invocation.Call.ID,
 		ToolName:   invocation.Call.Name,
-		Content:    fmt.Sprintf("replaced %d occurrence(s) in %s; result is %d bytes (%d Unicode characters, %d lines)", replacements, toolutil.DisplayPathInRoots(sandboxRoots, path), updatedBytes, updatedCharacters, updatedLines),
+		Content:    fmt.Sprintf("replaced %d occurrence(s) in %s; result is %d bytes (%d Unicode characters, %d lines)%s", replacements, toolutil.DisplayPathInRoots(sandboxRoots, path), updatedBytes, updatedCharacters, updatedLines, note),
 		Details: toolutil.ProducedFiles(map[string]any{
 			"path":               toolutil.DisplayPathInRoots(sandboxRoots, path),
 			"replacements":       replacements,

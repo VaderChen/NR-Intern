@@ -59,6 +59,14 @@ type Message struct {
 	Usage             *Usage             `json:"usage,omitempty"`
 	Metadata          map[string]any     `json:"metadata,omitempty"`
 	CreatedAt         time.Time          `json:"created_at"`
+	// RequestedModel 是送出請求時的模型名稱，只在上游回報的名稱不同時記錄，例如別名對應到有日期的版本。
+	RequestedModel string `json:"requested_model,omitempty"`
+	// Images 是隨這則使用者訊息或工具結果送給模型的圖片。
+	Images []ImageRef `json:"images,omitempty"`
+	// CacheBoundary 標示下一次移出舊工具結果時仍會原樣重送的結尾，供轉接層放置快取點；只存在於組出的歷史。
+	CacheBoundary bool `json:"-"`
+	// size 見 message_size.go，只存在於記憶體。
+	size *messageSize
 }
 
 // Attachment 是使用者透過 Browser／Desktop 對話輸入區上傳的檔案。
@@ -395,6 +403,13 @@ type Event struct {
 	Sequence      int64          `json:"sequence"`
 	CreatedAt     time.Time      `json:"created_at"`
 	Payload       map[string]any `json:"payload,omitempty"`
+}
+
+// EventRecord 是一筆已寫入的事件，Data 為原始 JSON。只轉送、不需要讀取本文時使用。
+type EventRecord struct {
+	Sequence int64
+	Type     string
+	Data     []byte
 }
 
 type ServiceStatus struct {

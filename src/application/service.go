@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,7 @@ type Service struct {
 	memories             ports.MemoryRepository
 	plans                ports.PlanRepository
 	attachments          ports.AttachmentRepository
+	fileHistory          ports.FileHistory
 	schedules            ports.ScheduleRepository
 	notifications        ports.NotificationRepository
 	notificationsEnabled atomic.Bool
@@ -68,6 +70,8 @@ type Service struct {
 	eventSequences sync.Map // Run ID -> int64；檔案 I/O 只持有對應 Run 的分片鎖。
 	closed         bool
 	wg             sync.WaitGroup
+	idleMemory     *time.Timer
+	freeMemory     func()
 }
 
 // Dependencies 取代一長串位置參數：這些欄位多半是介面，順序寫錯不會被型別系統擋下。
@@ -88,6 +92,8 @@ type Dependencies struct {
 	Plans ports.PlanRepository
 	// Attachments 可以是 nil；只有建立含附件的 Run 時才要求此能力。
 	Attachments ports.AttachmentRepository
+	// FileHistory 可以是 nil；此時還原檔案的 API 會回報 conflict。
+	FileHistory ports.FileHistory
 	// Schedules 可以是 nil：沒有排程儲存時，排程 API 會回報 conflict，
 	// 也不會啟動背景排程執行器。
 	Schedules ports.ScheduleRepository
@@ -120,6 +126,7 @@ func NewService(dependencies Dependencies) (*Service, error) {
 		memories:          dependencies.Memories,
 		plans:             dependencies.Plans,
 		attachments:       dependencies.Attachments,
+		fileHistory:       dependencies.FileHistory,
 		schedules:         dependencies.Schedules,
 		notifications:     dependencies.Notifications,
 		modelPrices:       cloneModelPrices(dependencies.ModelPrices),
@@ -135,6 +142,7 @@ func NewService(dependencies Dependencies) (*Service, error) {
 		pausedRuns:        map[string]bool{},
 		runSignals:        map[string]chan struct{}{},
 		watchers:          map[string]map[uint64]chan struct{}{},
+		freeMemory:        debug.FreeOSMemory,
 	}
 	service.notificationsEnabled.Store(dependencies.NotificationsEnabled)
 	service.memoryIsolatedProjects.Store(dependencies.MemoryIsolatedProjects)
@@ -165,6 +173,9 @@ func (s *Service) Close(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		s.stop()
+		if s.idleMemory != nil {
+			s.idleMemory.Stop()
+		}
 	}
 	s.mu.Unlock()
 	s.startMu.Unlock()

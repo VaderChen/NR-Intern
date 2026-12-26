@@ -61,6 +61,10 @@ func TestInstructionStreamPerformanceCompatibilitySmoke(t *testing.T) {
 	for _, value := range []string{
 		"一般文字：" + strings.Repeat("{example} ", 200),
 		`{"result":"一般 JSON，非工具"}`,
+		`[ {"status":"ok"} ]`,
+		`一般資料：[ {"status":"ok"} ]`,
+		`[說明](https://example.invalid)與[括號文字]`,
+		`文字結尾的 [`,
 		"\n  ```text\ncode example\n```",
 		"to=ordinary_example",
 		"一般文字：{ \"TYPE\" : \"tool_use\",\"name\":\"private\"}",

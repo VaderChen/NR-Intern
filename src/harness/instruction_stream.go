@@ -75,7 +75,7 @@ func (stream *instructionTextStream) Finish(finalContent string, emit func(strin
 }
 
 // pushReleased 讓一般答案維持即時串流，同時攔截模型違反協定、在說明文字後
-// 才輸出的 tool_use JSON。只在遇到「{」時短暫暫存並辨識固定協定前綴，
+// 才輸出的工具 JSON。遇到物件或陣列的開頭時，短暫暫存並辨識固定協定前綴，
 // 不會為了工具偵測而延遲整段一般回答。
 func (stream *instructionTextStream) pushReleased(delta string, emit func(string) error) error {
 	if stream.suppressing || delta == "" {
@@ -83,18 +83,18 @@ func (stream *instructionTextStream) pushReleased(delta string, emit func(string
 	}
 	stream.candidate.WriteString(delta)
 	value := stream.candidate.String()
-	// 已判定的一般文字只前移游標，不在每個大括號後重複複製剩餘全文。
+	// 已判定的一般文字只前移游標，不在每個括號後重複複製剩餘全文。
 	for value != "" {
-		brace := strings.IndexByte(value, '{')
-		if brace < 0 {
+		start := strings.IndexAny(value, "{[")
+		if start < 0 {
 			stream.candidate.Reset()
 			return emit(value)
 		}
-		if brace > 0 {
-			if err := emit(value[:brace]); err != nil {
+		if start > 0 {
+			if err := emit(value[:start]); err != nil {
 				return err
 			}
-			value = value[brace:]
+			value = value[start:]
 		}
 		possible, matched := embeddedInstructionToolPrefix(value)
 		if matched {
@@ -109,8 +109,8 @@ func (stream *instructionTextStream) pushReleased(delta string, emit func(string
 			}
 			return nil
 		}
-		// 不是工具 JSON；先放行左大括號，再繼續檢查後方是否另有工具指令。
-		if err := emit("{"); err != nil {
+		// 先放行已排除的括號，再繼續檢查後方是否另有工具指令。
+		if err := emit(value[:1]); err != nil {
 			return err
 		}
 		value = value[1:]
@@ -120,6 +120,9 @@ func (stream *instructionTextStream) pushReleased(delta string, emit func(string
 }
 
 func embeddedInstructionToolPrefix(value string) (possible, matched bool) {
+	if strings.HasPrefix(value, "[") {
+		value = value[1:]
+	}
 	const longestMarker = len(`{"type":"tool_call"`)
 	var compact [longestMarker]byte
 	length := 0
@@ -154,6 +157,14 @@ func instructionPrefixStatus(value string) (possible, matched bool) {
 	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
 	if trimmed == "" {
 		return true, false
+	}
+	if trimmed[0] == '[' {
+		firstItem := strings.TrimLeftFunc(trimmed[1:], unicode.IsSpace)
+		if firstItem == "" || firstItem[0] == '{' {
+			// 陣列的外框與第一個物件可能分開送達。先保留外框，等整批指令
+			// 解析完成；一般 JSON 陣列仍由 Finish 原樣送出。
+			return true, firstItem != ""
+		}
 	}
 	// 標記最長只有 10 bytes；不能對累積中的整份工具參數做 ToLower。
 	lower := strings.ToLower(trimmed[:min(len(trimmed), len("[tool_call"))])

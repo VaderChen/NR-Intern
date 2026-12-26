@@ -30,6 +30,7 @@ const (
 type toolOutcome struct {
 	call      domain.ToolCall
 	result    domain.ToolExecution
+	images    []domain.ImageRef
 	startedAt time.Time
 	duration  time.Duration
 	err       error
@@ -245,6 +246,12 @@ func shouldEnableBuiltinFallback(call domain.ToolCall, result domain.ToolExecuti
 	return true
 }
 
+// startsBackgroundJob 判斷呼叫是否要求在背景執行命令。
+func startsBackgroundJob(call domain.ToolCall) bool {
+	background, _ := call.Arguments["background"].(bool)
+	return background && strings.EqualFold(strings.TrimSpace(call.Name), systemShellToolName)
+}
+
 // groupToolCalls 把一輪的 tool call 切成可並行的連續區段，其餘呼叫各自成為單獨的群組。
 //
 // 只有「連續」的 read-only 呼叫可以並行：[read, write, read] 之中兩個 read
@@ -348,7 +355,7 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 			result: domain.ToolExecution{
 				ToolCallID: call.ID,
 				ToolName:   call.Name,
-				Content:    "工具未執行：此工具未在目前的工具供應階段公開。",
+				Content:    loopGuard.refuse(call),
 				IsError:    true,
 				Details: map[string]any{
 					"refused":              true,
@@ -365,7 +372,9 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 	if retriever.enabled() && !retrievalExempt(call.Name) {
 		retriever.reveal(call.Name)
 	}
-	if resolver, ok := r.Tools.(ports.ToolContractResolver); ok {
+	localRead := false
+	runtime := r.toolRuntime(ctx, call.Name)
+	if resolver, ok := runtime.(ports.ToolContractResolver); ok {
 		definition, err := resolver.ResolveDefinition(ctx, session, call.Name)
 		if err != nil || call.ExpectedContractID == "" || call.ExpectedContractID != domain.ToolContractID(definition) {
 			return toolOutcome{call: call, startedAt: startedAt, result: domain.ToolExecution{
@@ -375,6 +384,7 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 			}}
 		}
 		approvalExempt = approvalExemptToolNames([]domain.ToolDefinition{definition}, session)[call.Name]
+		localRead = localReadTool(definition)
 	}
 	uncertainRetry := false
 	if guarded, skip := loopGuard.before(call); skip {
@@ -424,6 +434,10 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 			return toolOutcome{call: call, startedAt: startedAt, duration: time.Since(startedAt), err: err}
 		}
 		defer r.Approvals.Cancel(request.ID)
+		// 核准可能等待很久，先保存已經成立的紀錄。
+		if err := flushHeldRecords(ctx, r.Sessions, session.ID); err != nil {
+			return toolOutcome{call: call, startedAt: startedAt, duration: time.Since(startedAt), err: err}
+		}
 		if err := sink.emitEvent("run.approval_required", map[string]any{"approval": request}); err != nil {
 			r.Approvals.Cancel(request.ID)
 			return toolOutcome{call: call, startedAt: startedAt, duration: time.Since(startedAt), err: err}
@@ -468,11 +482,14 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 			return toolOutcome{call: call, startedAt: startedAt, err: err}
 		}
 		if r.Sessions != nil {
-			if _, err := appendRecord(ctx, r.Sessions, session.ID, domain.SessionEntryToolDispatched, map[string]any{
+			intent := recordEntry(session.ID, domain.SessionEntryToolDispatched, map[string]any{
 				"operation_id": runID, "tool_call_id": call.ID, "tool_name": call.Name,
 				"call_signature": toolCallSignature(call),
-			}); err != nil {
-				return toolOutcome{call: call, startedAt: startedAt, err: err}
+			})
+			if !localRead || uncertainRetry || !holdRecord(ctx, intent) {
+				if _, err := appendEntry(ctx, r.Sessions, session.ID, intent); err != nil {
+					return toolOutcome{call: call, startedAt: startedAt, err: err}
+				}
 			}
 		}
 		// 保存派送意圖可能等待 I/O；完成後須再檢查取消，才可進入 Runtime。
@@ -480,7 +497,7 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 			return toolOutcome{call: call, startedAt: startedAt, err: err}
 		}
 		dispatched = true
-		executed, err := r.Tools.Execute(ctx, session, call, func(update domain.ToolExecution) error {
+		executed, err := runtime.Execute(ctx, session, call, func(update domain.ToolExecution) error {
 			return sink.emitEvent("tool.execution.update", map[string]any{
 				"tool_call_id": call.ID,
 				"tool_name":    call.Name,
@@ -551,8 +568,9 @@ func (r *Runner) executeToolCall(ctx context.Context, session domain.Session, ca
 		result.IsError = true
 		result.Content += "\n[執行結果未知：可能已產生副作用，請先唯讀查證，不得直接重送。]"
 	}
+	images := r.keepResultImages(ctx, session.ID, &result)
 	loopGuard.observe(call, result)
-	return toolOutcome{call: call, result: result, startedAt: startedAt, duration: time.Since(startedAt)}
+	return toolOutcome{call: call, result: result, images: images, startedAt: startedAt, duration: time.Since(startedAt)}
 }
 
 // approvalHeartbeatInterval 決定等待人工核准時的狀態回報頻率。

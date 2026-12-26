@@ -6,11 +6,13 @@ import (
 	"AgenticService/src/tools"
 	"AgenticService/src/tools/native/internal/toolutil"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"time"
+	"strconv"
+	"strings"
 )
 
 type DirectoryListTool struct {
@@ -19,13 +21,6 @@ type DirectoryListTool struct {
 }
 
 type DirectoryCreateTool struct{}
-
-type directoryEntry struct {
-	Path       string    `json:"path"`
-	Type       string    `json:"type"`
-	Size       int64     `json:"size,omitempty"`
-	ModifiedAt time.Time `json:"modified_at"`
-}
 
 func NewDirectoryListTool(maxOutputBytes, maxEntries int) *DirectoryListTool {
 	if maxOutputBytes <= 0 {
@@ -74,43 +69,55 @@ func (t *DirectoryListTool) Execute(ctx context.Context, invocation tools.Invoca
 	recursive := toolutil.Bool(invocation.Call.Arguments, "recursive", false)
 	maxDepth := toolutil.Int(invocation.Call.Arguments, "max_depth", 2, 1, 64)
 	limit := toolutil.Int(invocation.Call.Arguments, "max_entries", 200, 1, t.MaxEntries)
-	values := make([]directoryEntry, 0, min(limit, 200))
-	truncated := false
+	display := toolutil.PathDisplay(sandboxRoots)
+	// 每項一行並以 Tab 分隔。結果會留在對話歷史中反覆送出，逐項重複欄位名稱只會增加 token。
+	var output strings.Builder
+	fmt.Fprintf(&output, "%s\ntype\tbytes\tmodified_utc\tpath\n", printablePath(display(path)))
+	count, unreadable := 0, 0
+	nextStep := ""
 	var visit func(string, int) error
 	visit = func(directory string, depth int) error {
 		entries, err := os.ReadDir(directory)
 		if err != nil {
-			return err
+			if depth == 1 {
+				return err
+			}
+			unreadable++ // 沒有權限的子目錄不影響其他結果。
+			return nil
 		}
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if len(values) >= limit {
-				truncated = true
-				return nil
+			if count >= limit {
+				nextStep = "結果已達項目上限；請縮小 path/max_depth，或改用 file_search 定位相關檔案，不要逐檔展開整個目錄。"
+				return fs.SkipAll
 			}
 			entryPath := filepath.Join(directory, entry.Name())
 			entryInfo, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // 列舉期間已被刪除。
+			}
 			if err != nil {
 				return err
 			}
-			entryType := "file"
+			entryType, size := "file", strconv.FormatInt(entryInfo.Size(), 10)
 			switch {
 			case entry.Type()&os.ModeSymlink != 0:
-				entryType = "symlink"
+				entryType, size = "symlink", "-"
 			case entryInfo.IsDir():
-				entryType = "directory"
+				entryType, size = "dir", "-"
 			case !entryInfo.Mode().IsRegular():
-				entryType = "other"
+				entryType, size = "other", "-"
 			}
-			values = append(values, directoryEntry{
-				Path:       toolutil.DisplayPathInRoots(sandboxRoots, entryPath),
-				Type:       entryType,
-				Size:       entryInfo.Size(),
-				ModifiedAt: entryInfo.ModTime().UTC(),
-			})
-			if recursive && entryInfo.IsDir() && entry.Type()&os.ModeSymlink == 0 && depth < maxDepth {
+			line := entryType + "\t" + size + "\t" + entryInfo.ModTime().UTC().Format("2006-01-02 15:04") + "\t" + printablePath(display(entryPath)) + "\n"
+			if output.Len()+len(line) > t.MaxOutputBytes {
+				nextStep = "結果已達輸出上限；請縮小 path/max_depth，或改用 file_search 定位相關檔案，不要逐檔展開整個目錄。"
+				return fs.SkipAll
+			}
+			output.WriteString(line)
+			count++
+			if recursive && entryType == "dir" && depth < maxDepth {
 				if err := visit(entryPath, depth+1); err != nil {
 					return err
 				}
@@ -118,33 +125,20 @@ func (t *DirectoryListTool) Execute(ctx context.Context, invocation tools.Invoca
 		}
 		return nil
 	}
-	if err := visit(path, 1); err != nil {
+	if err := visit(path, 1); err != nil && !errors.Is(err, fs.SkipAll) {
 		if ctx.Err() != nil {
 			return domain.ToolExecution{}, ctx.Err()
 		}
 		return fileFailure(invocation.Call, err.Error()), nil
 	}
-	payload := map[string]any{"path": toolutil.DisplayPathInRoots(sandboxRoots, path), "entries": values, "count": len(values), "truncated": truncated}
-	if truncated {
-		payload["next_step"] = "結果已達項目上限；請縮小 path/max_depth，或改用 file_search 定位相關檔案，不要逐檔展開整個目錄。"
+	fmt.Fprintf(&output, "[共 %d 項]\n", count)
+	if unreadable > 0 {
+		fmt.Fprintf(&output, "[%d 個子目錄無法讀取，未列出內容]\n", unreadable)
 	}
-	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return domain.ToolExecution{}, err
+	if nextStep != "" {
+		output.WriteString("[" + nextStep + "]\n")
 	}
-	for len(data) > t.MaxOutputBytes && len(values) > 0 {
-		truncated = true
-		values = values[:len(values)-1]
-		payload["entries"] = values
-		payload["count"] = len(values)
-		payload["truncated"] = true
-		payload["next_step"] = "結果已達輸出上限；請縮小 path/max_depth，或改用 file_search 定位相關檔案，不要逐檔展開整個目錄。"
-		data, err = json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			return domain.ToolExecution{}, err
-		}
-	}
-	return domain.ToolExecution{ToolCallID: invocation.Call.ID, ToolName: invocation.Call.Name, Content: string(data), Details: map[string]any{"count": len(values), "truncated": truncated}}, nil
+	return domain.ToolExecution{ToolCallID: invocation.Call.ID, ToolName: invocation.Call.Name, Content: output.String(), Details: map[string]any{"count": count, "truncated": nextStep != "", "unreadable": unreadable}}, nil
 }
 
 func (t *DirectoryCreateTool) Definition() domain.ToolDefinition {

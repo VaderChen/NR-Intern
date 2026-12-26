@@ -3,7 +3,7 @@ package openaicompat
 import (
 	"AgenticService/src/domain"
 	"AgenticService/src/ports"
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,42 +18,37 @@ func decodeStream(reader io.Reader, fallbackModel, requestID, clientRequestID st
 	var taggedStream taggedThinkingStream
 	var proxy proxyTerminalState
 	partials := map[int]*partialCall{}
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	dataLines := []string{}
+	scanner := newStreamScanner(reader)
+	var event streamData
 	sawChunk := false
 	sawTerminal := false
 	sawDone := false
 
-	consume := func(data string) error {
-		data = strings.TrimSpace(data)
-		if data == "" {
+	consume := func(data []byte) error {
+		data = bytes.TrimSpace(data)
+		if len(data) == 0 {
 			return nil
 		}
-		if data == "[DONE]" {
+		if string(data) == "[DONE]" {
 			sawTerminal = true
 			sawDone = true
 			return nil
 		}
 		var chunk streamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		if err := json.Unmarshal(data, &chunk); err != nil {
 			return providerStreamDecodeError("chat stream decode", err, requestID, clientRequestID)
 		}
 		sawChunk = true
 		if chunk.Error != nil {
-			return &ProviderError{
-				Operation:       "stream",
-				Code:            firstText(chunk.Error.Code, chunk.Error.Type),
-				Message:         chunk.Error.Message,
-				RequestID:       requestID,
-				ClientRequestID: clientRequestID,
-				Retryable:       retryableStreamError(firstText(chunk.Error.Code, chunk.Error.Type), chunk.Error.Message),
-			}
+			return chunk.Error.providerError("stream", requestID, clientRequestID)
 		}
 		if chunk.Model != "" {
 			result.Model = chunk.Model
 		}
 		result.Usage = chunk.Usage.domainUsage(result.Usage)
+		if chunk.ServiceTier != "" {
+			result.Usage.Fast = isFastTier(chunk.ServiceTier)
+		}
 		proxy.observe(chunk.Model, chunk.ID)
 		for _, choice := range chunk.Choices {
 			delta := contentText(choice.Delta.Content)
@@ -121,28 +116,24 @@ func decodeStream(reader io.Reader, fallbackModel, requestID, clientRequestID st
 	}
 
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
-			if err := consume(strings.Join(dataLines, "\n")); err != nil {
+		line := bytes.TrimSuffix(scanner.Bytes(), []byte("\r"))
+		if len(line) == 0 {
+			if err := consume(event); err != nil {
 				return domain.ModelResponse{}, err
 			}
-			dataLines = dataLines[:0]
+			event = event[:0]
 			// finish_reason 後仍可能有 usage；只有 [DONE] 才停止讀取。
 			if sawDone {
 				break
 			}
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if line[0] == ':' || event.add(line) {
 			continue
 		}
 		// 部分相容服務回傳 newline-delimited JSON，而不是完整 SSE 欄位。
-		if strings.HasPrefix(strings.TrimSpace(line), "{") {
-			if err := consume(strings.TrimSpace(line)); err != nil {
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+			if err := consume(line); err != nil {
 				return domain.ModelResponse{}, err
 			}
 		}
@@ -150,10 +141,8 @@ func decodeStream(reader io.Reader, fallbackModel, requestID, clientRequestID st
 	if err := scanner.Err(); err != nil {
 		return domain.ModelResponse{}, &ProviderError{Operation: "stream read", Message: err.Error(), RequestID: requestID, ClientRequestID: clientRequestID, Retryable: true, Cause: err}
 	}
-	if len(dataLines) > 0 {
-		if err := consume(strings.Join(dataLines, "\n")); err != nil {
-			return domain.ModelResponse{}, err
-		}
+	if err := consume(event); err != nil {
+		return domain.ModelResponse{}, err
 	}
 	if err := proxy.failure(requestID, clientRequestID); err != nil {
 		return domain.ModelResponse{}, err
@@ -186,11 +175,13 @@ func decodeStream(reader io.Reader, fallbackModel, requestID, clientRequestID st
 	taggedContent, taggedReasoning, _ := splitTaggedThinking(content.String())
 	result.Content = taggedContent
 	result.Reasoning = mergeReasoning(reasoning.String(), taggedReasoning)
+	if result.StopReason == "length" {
+		return result, nil
+	}
 	calls, err := finalizeCalls(partials)
-	if err != nil {
+	if err = acceptCompleteToolCalls(&result, calls, err); err != nil {
 		return domain.ModelResponse{}, err
 	}
-	result.ToolCalls = calls
 	if len(calls) > 0 && result.StopReason == "" {
 		result.StopReason = "tool_calls"
 	}
@@ -208,14 +199,7 @@ func decodeJSONResponse(reader io.Reader, fallbackModel, requestID, clientReques
 		return domain.ModelResponse{}, &ProviderError{Operation: "JSON decode", Message: err.Error(), RequestID: requestID, ClientRequestID: clientRequestID, Retryable: errors.Is(err, io.ErrUnexpectedEOF), Cause: err}
 	}
 	if response.Error != nil {
-		return domain.ModelResponse{}, &ProviderError{
-			Operation:       "JSON response",
-			Code:            firstText(response.Error.Code, response.Error.Type),
-			Message:         response.Error.Message,
-			RequestID:       requestID,
-			ClientRequestID: clientRequestID,
-			Retryable:       retryableStreamError(firstText(response.Error.Code, response.Error.Type), response.Error.Message),
-		}
+		return domain.ModelResponse{}, response.Error.providerError("JSON response", requestID, clientRequestID)
 	}
 	if len(response.Choices) == 0 {
 		return domain.ModelResponse{}, fmt.Errorf("chat completion response contains no choices")
@@ -240,10 +224,14 @@ func decodeJSONResponse(reader io.Reader, fallbackModel, requestID, clientReques
 			return domain.ModelResponse{}, err
 		}
 	}
-	calls, err := decodeToolCalls(choice.Message.ToolCalls)
-	if err != nil {
-		return domain.ModelResponse{}, err
+	toolResult := domain.ModelResponse{StopReason: choice.FinishReason}
+	if toolResult.StopReason != "length" {
+		calls, err := decodeToolCalls(choice.Message.ToolCalls)
+		if err = acceptCompleteToolCalls(&toolResult, calls, err); err != nil {
+			return domain.ModelResponse{}, err
+		}
 	}
+	calls := toolResult.ToolCalls
 	if sink != nil {
 		for index, call := range calls {
 			encoded, _ := json.Marshal(call.Arguments)
@@ -260,14 +248,14 @@ func decodeJSONResponse(reader io.Reader, fallbackModel, requestID, clientReques
 	if modelName == "" {
 		modelName = fallbackModel
 	}
-	stopReason := choice.FinishReason
+	stopReason := toolResult.StopReason
 	if stopReason == "" && len(calls) > 0 {
 		stopReason = "tool_calls"
 	}
 	if stopReason == "" {
 		stopReason = "stop"
 	}
-	usage := response.Usage.domainUsage(domain.Usage{})
+	usage := response.Usage.domainUsage(domain.Usage{Fast: isFastTier(response.ServiceTier)})
 	if sink != nil && (usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0) {
 		value := usage
 		if err := sink(domain.ModelEvent{Type: domain.ModelEventUsage, Usage: &value}); err != nil {

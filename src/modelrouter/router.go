@@ -23,9 +23,17 @@ type Router struct {
 	mu        sync.RWMutex
 	defaultID string
 	providers map[string]Provider
+	limits    limitProbes
 }
 
-var _ ports.ProviderCatalog = (*Router)(nil)
+var (
+	_ ports.ProviderCatalog    = (*Router)(nil)
+	_ ports.ModelLimitResolver = (*Router)(nil)
+)
+
+type modelLister interface {
+	ListModels(context.Context) ([]string, error)
+}
 
 func New(defaultID string, values map[string]Provider) (*Router, error) {
 	defaultID = strings.TrimSpace(defaultID)
@@ -59,6 +67,7 @@ func (r *Router) Replace(defaultID string, values map[string]Provider) error {
 	r.mu.Lock()
 	r.defaultID = replacement.defaultID
 	r.providers = replacement.providers
+	r.limits.reset()
 	r.mu.Unlock()
 	return nil
 }
@@ -194,58 +203,47 @@ func (r *Router) ListProviderModels(ctx context.Context, providerID string) ([]s
 	if !exists {
 		return nil, fmt.Errorf("%w: provider %q", domain.ErrNotFound, providerID)
 	}
-	source, ok := provider.Model.(interface {
-		ListModels(context.Context) ([]string, error)
-	})
+	source, ok := provider.Model.(modelLister)
 	if !ok {
 		return nil, fmt.Errorf("%w: provider %q does not expose a model catalog", domain.ErrInvalidInput, providerID)
 	}
 	return source.ListModels(ctx)
 }
 
-// Capabilities 回報實際會被使用的模型限制。ContextWindow 為 0 代表未宣告。
-// DiscoverModelLimits 在背景向每個 Provider 的模型目錄問一次限制。
-//
-// context window 未宣告時，Harness 會退回設定檔的後備預算（預設 256K）——對本機
-// 模型那是天文數字，壓縮門檻因此永遠碰不到，實測造成每輪 8 萬 token、prefill 二十
-// 分鐘。多數 OpenAI-compatible 服務（LM Studio、vLLM、llama.cpp）會在 /v1/models
-// 回報 context_length 或 max_model_len，問一次就能省去人工宣告。
-//
-// 問不到不是錯誤：OpenAI 本身與部分本機服務（例如 mlx-server）不回報這個欄位，
-// 那些情況仍然需要在 Provider 設定裡填寫。因此這裡只記錄結果，不影響啟動。
+// DiscoverModelLimits 使用獨立的目錄逾時，避免一個無回應的來源耗盡其他來源的探測時間。
 func (r *Router) DiscoverModelLimits(ctx context.Context, logger *slog.Logger) {
-	r.mu.RLock()
-	ids := make([]string, 0, len(r.providers))
-	for id := range r.providers {
-		ids = append(ids, id)
-	}
-	r.mu.RUnlock()
-	sort.Strings(ids)
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	const concurrency = 4
+	slots := make(chan struct{}, concurrency)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	for _, provider := range r.ListProviders() {
+		select {
+		case <-ctx.Done():
 			return
+		case slots <- struct{}{}:
 		}
-		if _, err := r.ListProviderModels(ctx, id); err != nil {
-			if logger != nil {
-				logger.Debug("model catalog probe failed", "provider_id", id, "error", err)
+		workers.Go(func() {
+			defer func() { <-slots }()
+			done := r.probeLimits(ctx, provider.ID, false)
+			if done != nil {
+				<-done
 			}
-			continue
-		}
-		if logger == nil {
-			continue
-		}
-		capabilities := r.Capabilities(id, "")
-		if capabilities.ContextWindow > 0 {
-			logger.Info("model limits discovered from the provider",
-				"provider_id", id,
-				"context_window", capabilities.ContextWindow,
-				"max_output_tokens", capabilities.MaxOutputTokens,
-			)
-			continue
-		}
-		logger.Warn("provider does not report a context window; declare it in the provider settings",
-			"provider_id", id,
-		)
+			if logger == nil {
+				return
+			}
+			if err := r.limits.lastError(provider.ID); err != nil {
+				logger.Debug("model catalog probe failed", "provider_id", provider.ID, "error", err)
+				return
+			}
+			caps := r.Capabilities(provider.ID, "")
+			if caps.ContextWindow > 0 {
+				logger.Info("model limits discovered from the provider", "provider_id", provider.ID, "context_window", caps.ContextWindow, "max_output_tokens", caps.MaxOutputTokens)
+			} else if r.limitsPending(provider.ID) {
+				logger.Info("context window will be read after the local server loads the model", "provider_id", provider.ID)
+			} else {
+				logger.Warn("provider does not report a context window; declare it in the provider settings", "provider_id", provider.ID)
+			}
+		})
 	}
 }
 

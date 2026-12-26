@@ -30,6 +30,20 @@ func TruncateMiddle(value string, maxRunes int, marker string) string {
 	return validRuneString(value[:runePrefixEnd(value, head)]) + marker + validRuneString(value[start:])
 }
 
+// TruncateMiddleSpan 回傳 TruncateMiddle 截短時略過的字數範圍 [head, tail)。
+// marker 放不下時只保留開頭，略過範圍一直到結尾。
+func TruncateMiddleSpan(total, maxRunes int, marker string) (head, tail int) {
+	if maxRunes <= 0 || total <= maxRunes {
+		return total, total
+	}
+	available := maxRunes - utf8.RuneCountInString(marker)
+	if available <= 0 {
+		return maxRunes, total
+	}
+	head = available * 2 / 3
+	return head, total - (available - head)
+}
+
 func runePrefixEnd(value string, count int) int {
 	for index := range value {
 		if count == 0 {

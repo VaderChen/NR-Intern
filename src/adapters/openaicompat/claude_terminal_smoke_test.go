@@ -17,7 +17,7 @@ func TestClaudeTerminalSnapshotSmoke(t *testing.T) {
 		}{
 			{"text", `{"type":"text","text":"中文"}`, `{"type":"text_delta","text":"回答"}`, "end_turn", "stop", 0, false},
 			{"tool", `{"type":"tool_use","id":"t1","name":"write","input":{}}`, `{"type":"input_json_delta","partial_json":"{\"text\":\"完成\"}"}`, "tool_use", "tool_calls", 1, false},
-			{"partial_tool", `{"type":"tool_use","id":"t1","name":"write","input":{}}`, `{"type":"input_json_delta","partial_json":"{\"text\":"}`, "tool_use", "", 0, true},
+			{"partial_tool", `{"type":"tool_use","id":"t1","name":"write","input":{}}`, `{"type":"input_json_delta","partial_json":"{\"text\":"}`, "tool_use", "tool_arguments_incomplete", 0, false},
 			{"truncated_tool", `{"type":"tool_use","id":"t1","name":"write","input":{}}`, `{"type":"input_json_delta","partial_json":"{\"text\":"}`, "max_tokens", "length", 0, false},
 			{"context_limit", `{"type":"tool_use","id":"t1","name":"write","input":{}}`, `{"type":"input_json_delta","partial_json":"{\"text\":"}`, "model_context_window_exceeded", "length", 0, false},
 			{"truncated_thinking", `{"type":"thinking","thinking":""}`, `{"type":"thinking_delta","thinking":"尚未完成"}`, "max_tokens", "length", 0, false},
@@ -33,7 +33,7 @@ func TestClaudeTerminalSnapshotSmoke(t *testing.T) {
 				}
 				events = append(events, fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":4}}`, tc.reason), `{"type":"message_delta","delta":{},"usage":{"output_tokens":5}}`, `{"type":"message_stop"}`)
 				progress := 0
-				result, err := decodeClaude(fragmentedReader{strings.NewReader(claudeSmokeStream(events...))}, true, "synthetic", "", func(e domain.ModelEvent) error {
+				result, _, err := decodeReply(fragmentedReader{strings.NewReader(claudeSmokeStream(events...))}, true, false, "synthetic", "", func(e domain.ModelEvent) error {
 					if e.Type == domain.ModelEventProgress {
 						progress++
 					}
@@ -65,7 +65,7 @@ func TestClaudeTerminalSnapshotSmoke(t *testing.T) {
 func TestClaudeJSONTruncationSmoke(t *testing.T) {
 	for _, reason := range []string{"max_tokens", "model_context_window_exceeded"} {
 		body := fmt.Sprintf(`{"type":"message","content":[{"type":"thinking","thinking":"未完成"},{"type":"tool_use","id":"t1","name":"write","input":null}],"stop_reason":%q}`, reason)
-		result, err := decodeClaude(strings.NewReader(body), false, "synthetic", "", nil)
+		result, _, err := decodeReply(strings.NewReader(body), false, false, "synthetic", "", nil)
 		if err != nil || result.StopReason != "length" || len(result.ToolCalls) != 0 || result.Continuation != nil {
 			t.Fatalf("截斷未正確處理：%+v %v", result, err)
 		}
@@ -74,7 +74,7 @@ func TestClaudeJSONTruncationSmoke(t *testing.T) {
 
 func TestClaudeNoTerminalNoToolsSmoke(t *testing.T) {
 	body := claudeSmokeStream(`{"type":"message_start","message":{}}`, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"write","input":{}}}`, `{"type":"content_block_stop","index":0}`, `{"type":"message_delta","delta":{"stop_reason":"tool_use"}}`)
-	result, err := decodeClaude(strings.NewReader(body), true, "synthetic", "", nil)
+	result, _, err := decodeReply(strings.NewReader(body), true, false, "synthetic", "", nil)
 	if err == nil || len(result.ToolCalls) != 0 {
 		t.Fatal("缺少訊息終態仍交付工具")
 	}

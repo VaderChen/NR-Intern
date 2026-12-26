@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func (m *Manager) executionFromResult(call domain.ToolCall, config ServerConfig, result *mcp.CallToolResult, owners ...string) domain.ToolExecution {
+func (m *Manager) executionFromResult(state *serverState, call domain.ToolCall, config ServerConfig, result *mcp.CallToolResult, owners ...string) domain.ToolExecution {
 	execution := domain.ToolExecution{ToolCallID: call.ID, ToolName: call.Name, Details: map[string]any{
 		"mcp_server_id": config.ID, "mcp_transport": config.Transport,
 	}}
@@ -61,18 +62,27 @@ func (m *Manager) executionFromResult(call domain.ToolCall, config ServerConfig,
 			parts = append(parts, value.Text)
 			contentTypes = append(contentTypes, "text")
 		case *mcp.ResourceLink:
-			parts = append(parts, fmt.Sprintf("MCP Resource：%s (%s)", value.Name, value.URI))
+			// 讀取方式只在第一個連結說明，避免逐項重複。
+			reader := ""
+			if !slices.Contains(contentTypes, "resource_link") {
+				reader = m.resourceReader(state)
+			}
+			parts = append(parts, describeResourceLink(value, reader))
 			contentTypes = append(contentTypes, "resource_link")
 		case *mcp.EmbeddedResource:
 			if value.Resource != nil && value.Resource.Text != "" {
 				parts = append(parts, value.Resource.Text)
 			} else if value.Resource != nil {
+				if strings.HasPrefix(value.Resource.MIMEType, "image/") && len(value.Resource.Blob) > 0 {
+					execution.Images = append(execution.Images, value.Resource.Blob)
+				}
 				parts = append(parts, fmt.Sprintf("MCP Embedded Resource：%s", value.Resource.URI))
 			}
 			contentTypes = append(contentTypes, "embedded_resource")
 		case *mcp.ImageContent:
 			parts = append(parts, fmt.Sprintf("[MCP 圖片：%s，%d bytes]", value.MIMEType, len(value.Data)))
 			contentTypes = append(contentTypes, "image")
+			execution.Images = append(execution.Images, value.Data)
 		case *mcp.AudioContent:
 			parts = append(parts, fmt.Sprintf("[MCP 音訊：%s，%d bytes]", value.MIMEType, len(value.Data)))
 			contentTypes = append(contentTypes, "audio")

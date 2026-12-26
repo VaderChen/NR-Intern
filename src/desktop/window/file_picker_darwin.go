@@ -4,6 +4,7 @@ package window
 
 /*
 #cgo CFLAGS: -fblocks
+#cgo LDFLAGS: -framework AppKit
 int nr_install_file_picker(void *window_handle);
 */
 import "C"

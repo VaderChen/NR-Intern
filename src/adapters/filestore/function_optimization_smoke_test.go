@@ -128,7 +128,7 @@ func TestRunRetentionFunctionCompatibilitySmoke(t *testing.T) {
 			got.protected[id] = rng.Intn(4) == 0
 		}
 		referenceFunctionPrune(want)
-		changed := got.pruneLocked()
+		changed := len(got.pruneLocked()) > 0
 		if !reflect.DeepEqual(got.runs, want.runs) || !reflect.DeepEqual(got.pruned, want.pruned) || changed != (len(want.pruned) > 1) {
 			t.Fatalf("第 %d 組留存結果／順序不同", sample)
 		}

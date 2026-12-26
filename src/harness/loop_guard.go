@@ -18,6 +18,8 @@ const (
 	// 「模型真的修好了」的那幾次嘗試。
 	maxRepeatedIdenticalErrors = 4
 	maxBlockedCallsPerStrategy = 2
+	// maxStoppedCalls 是停止副作用後，仍列在目錄裡的寫入工具最多可再被呼叫幾次；到達後才從目錄移除。
+	maxStoppedCalls = 3
 )
 
 type blockedMutationStrategy struct {
@@ -31,14 +33,18 @@ type toolLoopGuard struct {
 	mu                   sync.Mutex
 	definitions          map[string]domain.ToolDefinition
 	successfulSignatures map[string]bool
-	latestResourceCalls  map[string]string
-	mutationSummaries    map[string]string
-	failureCounts        map[string]int
-	blockedStrategies    map[string]*blockedMutationStrategy
+	// repeatedSuccesses 是已成功的呼叫又被原樣要求的次數；shellSignatures 是其中的 Shell 指令。
+	repeatedSuccesses   map[string]int
+	shellSignatures     map[string]bool
+	latestResourceCalls map[string]string
+	mutationSummaries   map[string]string
+	failureCounts       map[string]int
+	blockedStrategies   map[string]*blockedMutationStrategy
 	// repeatedErrors 與 blockedErrors 不看內容，只看同一資源重複出現的相同錯誤。
 	repeatedErrors      map[string]int
 	blockedErrors       map[string]string
 	forcedReason        string
+	stoppedCalls        int
 	uncertainSignatures map[string]bool
 }
 
@@ -50,6 +56,8 @@ func newToolLoopGuard(definitions []domain.ToolDefinition) *toolLoopGuard {
 	return &toolLoopGuard{
 		definitions:          byName,
 		successfulSignatures: map[string]bool{},
+		repeatedSuccesses:    map[string]int{},
+		shellSignatures:      map[string]bool{},
 		latestResourceCalls:  map[string]string{},
 		mutationSummaries:    map[string]string{},
 		failureCounts:        map[string]int{},
@@ -79,6 +87,12 @@ func (g *toolLoopGuard) before(call domain.ToolCall) (domain.ToolExecution, bool
 		return result, true
 	}
 	if g.forcedReason == "" && g.successfulSignatures[signature] {
+		// 重複的操作一律不執行。沒有明確目標檔案的呼叫（Shell、MCP）無法分辨是修改還是查看狀態，
+		// 長任務常會再看一次進度，因此第一次只略過並說明；立刻停用所有寫入工具，模型只能用唯讀工具
+		// 繞路直到回合耗盡。目標明確的檔案操作則必定是多餘的，維持直接停止。
+		if g.repeatedSuccesses[signature]++; mutationResource(definition, call.Arguments) == "" && g.repeatedSuccesses[signature] < maxBlockedCallsPerStrategy {
+			return repeatedSuccessResult(call), true
+		}
 		g.forcedReason = fmt.Sprintf("模型重複要求已成功執行的副作用工具 %s，Harness 已略過重複操作。", call.Name)
 	}
 	if g.forcedReason == "" {
@@ -112,6 +126,9 @@ func (g *toolLoopGuard) observe(call domain.ToolCall, result domain.ToolExecutio
 	definition, exists := g.definitions[strings.TrimSpace(call.Name)]
 	if !exists || definition.ReadOnly {
 		return
+	}
+	if startsBackgroundJob(call) {
+		return // 停止伺服器後以相同命令重新啟動是正常操作；仍在執行的相同命令由工具判斷。
 	}
 	resource := mutationResource(definition, call.Arguments)
 	strategy := mutationStrategyKey(definition, call)
@@ -160,11 +177,22 @@ func (g *toolLoopGuard) observe(call domain.ToolCall, result domain.ToolExecutio
 	if previous := g.latestResourceCalls[resource]; resource != "" && previous != "" && previous != signature {
 		// 產物已變更，較早的內容不代表現在的狀態；允許後續有意義的修正或回復。
 		delete(g.successfulSignatures, previous)
+		delete(g.repeatedSuccesses, previous)
 	}
 	g.successfulSignatures[signature] = true
 	if resource == "" {
+		if definition.Name == systemShellToolName {
+			g.shellSignatures[signature] = true
+		}
 		return
 	}
+	// 檔案已變更，同一個本機指令（例如重跑測試）不再是沒有進展的重複。
+	// 遠端與 MCP 操作不受本機檔案影響，仍視為重複。
+	for command := range g.shellSignatures {
+		delete(g.successfulSignatures, command)
+		delete(g.repeatedSuccesses, command)
+	}
+	clear(g.shellSignatures)
 	g.latestResourceCalls[resource] = signature
 	g.mutationSummaries[resource] = fmt.Sprintf("%s → %s：%s",
 		strings.TrimSpace(call.Name), strings.TrimPrefix(resource, "atomic-resource:"), truncateLoopGuardText(result.Content, 400))
@@ -396,6 +424,36 @@ func guardedToolResult(call domain.ToolCall, reason string) domain.ToolExecution
 			"execution_state": domain.ToolNotDispatched,
 		},
 	}
+}
+
+// refuse 說明寫入工具為何不能使用。停止副作用後工具可能仍列在目錄裡，見 Runner.Run 的 keepCatalog。
+func (g *toolLoopGuard) refuse(call domain.ToolCall) string {
+	const hidden = "工具未執行：此工具未在目前的工具供應階段公開。"
+	if g == nil {
+		return hidden
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, exists := g.definitions[strings.TrimSpace(call.Name)]; !exists || g.forcedReason == "" {
+		return hidden
+	}
+	g.stoppedCalls++
+	return "工具未執行：這次工作已停止新的副作用操作，之後的寫入類呼叫都不會執行。請只用唯讀工具核對，再如實說明已完成與未完成的部分。"
+}
+
+// keepsStopping 回報模型是否在停止副作用後仍持續呼叫寫入工具。
+func (g *toolLoopGuard) keepsStopping() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stoppedCalls >= maxStoppedCalls
+}
+
+// repeatedSuccessResult 用於第一次重複：說明沒有執行，其他工具仍可繼續使用。
+func repeatedSuccessResult(call domain.ToolCall) domain.ToolExecution {
+	result := guardedToolResult(call, "")
+	result.Content = "這次沒有執行：相同的呼叫已經成功過，之後也沒有用檔案工具變更過檔案，先前的結果仍然有效。" +
+		"需要最新狀態時改用唯讀工具，或調整參數以反映這次的目的；再次送出相同的呼叫會停止這次工作的所有寫入操作。"
+	return result
 }
 
 func guardedToolFailure(call domain.ToolCall, reason string) domain.ToolExecution {

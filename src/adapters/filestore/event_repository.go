@@ -12,6 +12,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,94 @@ type RunEventRepository struct {
 	mu      sync.Mutex
 	locks   [64]sync.RWMutex
 	indexes indexCache[*eventOffsetIndex]
+	// streams 是各 Run 串流期間沿用的檔案，由該 Run 的分片鎖保護內容、mu 保護 map。
+	// 只在連續的片段之間保留；下一筆需要落盤的事件寫完就關閉。
+	streams map[string]*os.File
+	// syncFile 只供測試觀察落盤時機；nil 使用 (*os.File).Sync。
+	syncFile func(*os.File) error
+}
+
+// deferredSync 判斷事件能否不等待落盤就回報成功。只適用於沒有獨有內容的事件：
+// 串流片段會由後面的 message.end 或 tool.execution.end 完整記錄一次，
+// turn.start、turn.end、message.start 只是標記，turn.usage 的數字也在 message.end 裡，
+// tool.execution.start、tool.execution.end 與工具、使用者訊息的 message.end 則已先寫入 transcript 並落盤。
+// agent.start 與 agent.end 的內容同樣在 transcript 的操作紀錄裡。
+// agent.progress 是當下的畫面提示，tools.retrieved 只有兩個數量；過了那一刻就不再需要。
+// 模型回覆的 message.end 也在寫入 transcript 之後才送出；只有帶思考內容時才逐筆落盤，因為 transcript 不保存思考。
+//
+// 這些事件仍立即寫入檔案，程序當機不會遺失；下一筆其他事件的 Sync 會連同它們
+// 一起落盤，順序不變。斷電最多少掉最後一筆已落盤事件之後的片段與標記。
+//
+// 一次回覆可能有數百個片段；逐筆 Sync 在外接磁碟上每筆約 20ms，會直接拖慢串流。
+func deferredSync(event domain.Event) bool {
+	switch event.Type {
+	case "message.delta", "message.thinking_delta", "tool_call.delta", "tool.execution.update",
+		"turn.start", "turn.end", "message.start", "turn.usage", "tool.execution.start", "tool.execution.end",
+		"agent.start", "agent.end", "agent.progress", "tools.retrieved":
+		return true
+	case "message.end":
+		message, ok := event.Payload["message"].(domain.Message)
+		return ok && (message.Role == "tool" || message.Role == "user" || message.Role == "assistant" && message.Reasoning == "")
+	}
+	return false
+}
+
+func (r *RunEventRepository) sync(file *os.File) error {
+	if r.syncFile != nil {
+		return r.syncFile(file)
+	}
+	return file.Sync()
+}
+
+// takeStream 取出沿用中的檔案；呼叫端持有該 Run 的分片鎖，並負責放回或關閉。
+func (r *RunEventRepository) takeStream(runID string) *os.File {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	file := r.streams[runID]
+	delete(r.streams, runID)
+	return file
+}
+
+func (r *RunEventRepository) closeStream(runID string) {
+	if file := r.takeStream(runID); file != nil {
+		_ = file.Close()
+	}
+}
+
+// lineBuffers 重複使用編碼緩衝；超過 maxLineBuffer 的不留下，避免一筆大型結果長期占用記憶體。
+var lineBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func keepLineBuffer(buffer *bytes.Buffer) {
+	if buffer.Cap() <= maxLineBuffer {
+		lineBuffers.Put(buffer)
+	}
+}
+
+// encodeEventLine 回傳含換行、大小剛好的一行，內容與 json.Marshal 相同。
+func encodeEventLine(event domain.Event) ([]byte, error) {
+	buffer := lineBuffers.Get().(*bytes.Buffer)
+	buffer.Reset()
+	defer keepLineBuffer(buffer)
+	if err := json.NewEncoder(buffer).Encode(event); err != nil {
+		return nil, err
+	}
+	return append(make([]byte, 0, buffer.Len()), buffer.Bytes()...), nil
+}
+
+func openEventLog(path string) (*os.File, error) {
+	const flags = os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	file, err := os.OpenFile(path, flags, 0o640)
+	if errors.Is(err, os.ErrNotExist) {
+		// 建構時只建得了預設根的目錄；RAM disk 可能是之後才掛上來的，所以缺少時補建。
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			return nil, fmt.Errorf("create run event store: %w", err)
+		}
+		file, err = os.OpenFile(path, flags, 0o640)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open run event log: %w", err)
+	}
+	return file, nil
 }
 
 func NewRunEventRepository(dataDir string) (*RunEventRepository, error) {
@@ -70,9 +159,20 @@ func (r *RunEventRepository) Append(ctx context.Context, event domain.Event) err
 	lock := r.runLock(event.RunID)
 	lock.Lock()
 	defer lock.Unlock()
-	last, err := r.lastSequenceLocked(ctx, event.RunID, path)
+	file := r.takeStream(event.RunID)
+	defer func() {
+		if file != nil {
+			_ = file.Close()
+		}
+	}()
+	last, indexed, err := r.lastSequenceLocked(ctx, event.RunID, path, file)
 	if err != nil {
 		return err
+	}
+	if file != nil && !indexed {
+		// 索引失效代表路徑上的檔案可能已被替換，不能繼續寫進先前開啟的那一份。
+		_ = file.Close()
+		file = nil
 	}
 	if event.Sequence != last+1 {
 		return fmt.Errorf("%w: run %q event sequence must be %d, got %d", domain.ErrConflict, event.RunID, last+1, event.Sequence)
@@ -86,34 +186,43 @@ func (r *RunEventRepository) Append(ctx context.Context, event domain.Event) err
 			r.mu.Unlock()
 		}
 	}()
-	data, err := json.Marshal(event)
+	data, err := encodeEventLine(event)
 	if err != nil {
 		return fmt.Errorf("encode run event: %w", err)
 	}
-	// 建構時只建得了預設根的目錄；RAM disk 可能是之後才掛上來的，所以這裡補建。
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return fmt.Errorf("create run event store: %w", err)
+	if file == nil {
+		if file, err = openEventLog(path); err != nil {
+			return err
+		}
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
-	if err != nil {
-		return fmt.Errorf("open run event log: %w", err)
-	}
-	if _, err := file.Write(append(data, '\n')); err != nil {
-		_ = file.Close()
+	if _, err := file.Write(data); err != nil {
 		return fmt.Errorf("append run event: %w", err)
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("sync run event: %w", err)
+	deferred := deferredSync(event)
+	if !deferred {
+		if err := r.sync(file); err != nil {
+			return fmt.Errorf("sync run event: %w", err)
+		}
 	}
-	info, statErr := file.Stat()
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close run event: %w", err)
+	info, err := file.Stat()
+	if err != nil {
+		return err
 	}
-	if statErr != nil {
-		return statErr
+	if !deferred {
+		closing := file
+		file = nil
+		if err := closing.Close(); err != nil {
+			return fmt.Errorf("close run event: %w", err)
+		}
 	}
 	r.mu.Lock()
+	if deferred {
+		if r.streams == nil {
+			r.streams = map[string]*os.File{}
+		}
+		r.streams[event.RunID] = file
+		file = nil
+	}
 	index, _ := r.indexes.get(event.RunID)
 	if index == nil && last == 0 {
 		index = &eventOffsetIndex{ends: []int64{0}}
@@ -121,6 +230,7 @@ func (r *RunEventRepository) Append(ctx context.Context, event domain.Event) err
 	if index != nil && int64(len(index.ends)) == event.Sequence {
 		index.ends = append(index.ends, info.Size())
 		index.info = info
+		index.remember(data[:len(data)-1], event.Type)
 		r.indexes.set(event.RunID, index)
 	} else {
 		r.indexes.delete(event.RunID)
@@ -131,49 +241,147 @@ func (r *RunEventRepository) Append(ctx context.Context, event domain.Event) err
 }
 
 func (r *RunEventRepository) List(ctx context.Context, runID string, afterSequence int64) ([]domain.Event, error) {
+	values, _, err := r.list(ctx, runID, afterSequence, math.MaxInt)
+	return values, err
+}
+
+func (r *RunEventRepository) ListPage(ctx context.Context, runID string, afterSequence int64, limit int) ([]domain.Event, bool, error) {
+	values, last, err := r.list(ctx, runID, afterSequence, max(limit, 1))
+	return values, err == nil && len(values) > 0 && values[len(values)-1].Sequence < last, err
+}
+
+// Last 只讀檔尾。末行不完整、無法解碼或不屬於這個 Run 時交由 List 完整驗證與修復。
+func (r *RunEventRepository) Last(ctx context.Context, runID string) (domain.Event, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return domain.Event{}, false, err
 	}
 	path, err := r.eventPath(runID)
 	if err != nil {
-		return nil, err
+		return domain.Event{}, false, err
 	}
 	lock := r.runLock(runID)
 	lock.Lock()
 	defer lock.Unlock()
-	if index := r.validEventIndex(runID, path); index != nil {
-		values, err := readIndexedEvents(ctx, path, runID, afterSequence, index)
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return domain.Event{}, false, nil
+	}
+	if err != nil {
+		return domain.Event{}, false, err
+	}
+	defer file.Close()
+	line, err := lastCompleteLine(file)
+	if err != nil {
+		return domain.Event{}, false, err
+	}
+	var event domain.Event
+	if len(line) == 0 || json.Unmarshal(line, &event) != nil || event.RunID != runID || event.ID == "" || event.Type == "" || event.Sequence < 1 {
+		return domain.Event{}, false, nil
+	}
+	return event, true, nil
+}
+
+// lastCompleteLine 從檔尾往前讀；檔案不是以換行結束時回傳空值。
+func lastCompleteLine(file *os.File) ([]byte, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	for length := int64(4096); ; length *= 4 {
+		length = min(length, size)
+		data := make([]byte, length)
+		if _, err := file.ReadAt(data, size-length); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		body, complete := bytes.CutSuffix(data, []byte{'\n'})
+		if !complete {
+			return nil, nil
+		}
+		if start := bytes.LastIndexByte(body, '\n'); start >= 0 || length == size {
+			return body[start+1:], nil
+		}
+	}
+}
+
+// list 回傳 afterSequence 之後最多 limit 筆，以及檔案目前的末筆序號。
+func (r *RunEventRepository) list(ctx context.Context, runID string, afterSequence int64, limit int) ([]domain.Event, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	path, err := r.eventPath(runID)
+	if err != nil {
+		return nil, 0, err
+	}
+	lock := r.runLock(runID)
+	lock.Lock()
+	defer lock.Unlock()
+	if index := r.validEventIndex(runID, path, nil); index != nil {
+		values, err := readIndexedEvents(ctx, path, runID, afterSequence, limit, index)
 		if err == nil || ctx.Err() != nil {
-			return values, err
+			return values, int64(len(index.ends) - 1), err
 		}
 		// 索引讀取異常時交回完整驗證／隔離路徑，不能繼續信任舊位移。
 		r.mu.Lock()
 		r.indexes.delete(runID)
 		r.mu.Unlock()
 	}
-	values, _, err := r.readEventLogLocked(ctx, runID, path, afterSequence, true)
+	values, last, err := r.readEventLogLocked(ctx, runID, path, afterSequence, limit)
 	r.mu.Lock()
 	if err != nil {
 		// 發現中段損壞後不能讓 Append 以舊快取繼續寫入。
 		r.indexes.delete(runID)
 	}
 	r.mu.Unlock()
-	return values, err
+	return values, last, err
 }
 
-func (r *RunEventRepository) lastSequenceLocked(ctx context.Context, runID, path string) (int64, error) {
-	if index := r.validEventIndex(runID, path); index != nil {
-		return int64(len(index.ends) - 1), nil
+// ListRecords 與 ListPage 相同，但原樣回傳寫入時的 JSON，不解碼本文。
+func (r *RunEventRepository) ListRecords(ctx context.Context, runID string, afterSequence int64, limit int) ([]domain.EventRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	_, last, err := r.readEventLogLocked(ctx, runID, path, 0, false)
+	path, err := r.eventPath(runID)
 	if err != nil {
-		return 0, err
+		return nil, false, err
 	}
-	return last, nil
+	lock := r.runLock(runID)
+	lock.Lock()
+	defer lock.Unlock()
+	index := r.validEventIndex(runID, path, nil)
+	if index == nil {
+		// 完整驗證、修復尾筆並重建索引。
+		if _, _, err := r.readEventLogLocked(ctx, runID, path, 0, 0); err != nil {
+			return nil, false, err
+		}
+		if index = r.validEventIndex(runID, path, nil); index == nil {
+			return []domain.EventRecord{}, false, nil // 還沒有事件檔
+		}
+	}
+	values, err := readIndexedRecords(ctx, path, runID, afterSequence, max(limit, 1), index)
+	if err != nil {
+		r.mu.Lock()
+		r.indexes.delete(runID)
+		r.mu.Unlock()
+		return nil, false, err
+	}
+	return values, len(values) > 0 && values[len(values)-1].Sequence < int64(len(index.ends)-1), nil
 }
 
-// 逐行驗證，只修復缺少換行且 JSON 未完成的最後一筆。中段錯誤與序號異常不能跳過。
-func (r *RunEventRepository) readEventLogLocked(ctx context.Context, runID, path string, after int64, collect bool) ([]domain.Event, int64, error) {
+// lastSequenceLocked 回傳最後序號，以及它是否直接來自仍有效的索引。held 是沿用中的檔案。
+func (r *RunEventRepository) lastSequenceLocked(ctx context.Context, runID, path string, held *os.File) (int64, bool, error) {
+	if index := r.validEventIndex(runID, path, held); index != nil {
+		return int64(len(index.ends) - 1), true, nil
+	}
+	_, last, err := r.readEventLogLocked(ctx, runID, path, 0, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	return last, false, nil
+}
+
+// 逐行驗證，只修復缺少換行且 JSON 未完成（或仍是 NUL）的最後一筆。中段錯誤與序號異常不能跳過。
+func (r *RunEventRepository) readEventLogLocked(ctx context.Context, runID, path string, after int64, limit int) ([]domain.Event, int64, error) {
 	r.mu.Lock()
 	r.indexes.delete(runID)
 	r.mu.Unlock()
@@ -209,7 +417,9 @@ func (r *RunEventRepository) readEventLogLocked(ctx context.Context, runID, path
 		if decodeErr != nil {
 			var probe domain.Event
 			tailErr := json.NewDecoder(bytes.NewReader(line)).Decode(&probe)
-			if errors.Is(readErr, io.EOF) && errors.Is(tailErr, io.ErrUnexpectedEOF) {
+			// 斷電時，尚未落盤的片段可能只留下檔案長度而內容為 NUL。合法 JSON 不含 NUL，
+			// 這種尾段與寫到一半的尾筆一樣可以安全截掉。
+			if errors.Is(readErr, io.EOF) && (errors.Is(tailErr, io.ErrUnexpectedEOF) || bytes.IndexByte(line, 0) >= 0) {
 				if err := repairEventTail(path, offset, false); err != nil {
 					return nil, last, err
 				}
@@ -222,7 +432,7 @@ func (r *RunEventRepository) readEventLogLocked(ctx context.Context, runID, path
 		}
 		last = event.Sequence
 		ends = append(ends, offset+int64(len(line)))
-		if collect && event.Sequence > after {
+		if event.Sequence > after && len(values) < limit {
 			values = append(values, event)
 		}
 		offset += int64(len(line))
@@ -322,6 +532,7 @@ func (r *RunEventRepository) Delete(runID string) error {
 }
 
 func (r *RunEventRepository) deleteLocked(runID, path string) error {
+	r.closeStream(runID) // Windows 無法刪除仍開啟的檔案。
 	removeErr := os.Remove(path)
 	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 		return fmt.Errorf("delete run events: %w", removeErr)

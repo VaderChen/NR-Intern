@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func fileInvocation(root, name string, arguments map[string]any) tools.Invocation {
@@ -31,6 +32,9 @@ func TestWriteToolRefusesImplicitOverwriteAndPreservesFile(t *testing.T) {
 	}
 	if !result.IsError {
 		t.Fatalf("implicit overwrite succeeded: %+v", result)
+	}
+	if !strings.Contains(result.Content, "existing.txt 已存在") || !strings.Contains(result.Content, "overwrite=true") {
+		t.Fatalf("沒有說明檔案已存在與補救方式：%s", result.Content)
 	}
 	data, _ := os.ReadFile(path)
 	if string(data) != "original" {
@@ -114,5 +118,53 @@ func TestFileReadRejectsLineRangeWithActionableMessage(t *testing.T) {
 		if !strings.Contains(result.Content, want) {
 			t.Fatalf("錯誤訊息應包含 %q 讓模型能直接改正：%s", want, result.Content)
 		}
+	}
+}
+
+func TestReadToolFormatsLinesAndHandlesUnreadableContent(t *testing.T) {
+	root := t.TempDir()
+	long := strings.Repeat("長", 1_000)
+	for name, content := range map[string]string{"plain.txt": "甲\n\n  乙\n", "minified.js": long + "\n第二行\n", "image.bin": "GIF\x00資料"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(arguments map[string]any) domain.ToolExecution {
+		t.Helper()
+		result, err := NewReadTool(1_024).Execute(context.Background(), fileInvocation(root, "file_read", arguments), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if result := read(map[string]any{"path": "plain.txt"}); result.Content != "1\t甲\n2\t\n3\t  乙\n" {
+		t.Errorf("內容 = %q", result.Content)
+	}
+	// 單行超過上限時仍要讀到開頭，並能從下一行繼續。
+	result := read(map[string]any{"path": "minified.js"})
+	if !utf8.ValidString(result.Content) || !strings.HasPrefix(result.Content, "1\t長長") || !strings.Contains(result.Content, "第 1 行共 3000 bytes") || !strings.Contains(result.Content, "start_line=2") {
+		t.Errorf("過長的行 = %q", result.Content)
+	}
+	if result := read(map[string]any{"path": "minified.js", "start_line": 2.0}); result.Content != "2\t第二行\n" {
+		t.Errorf("繼續讀取 = %q", result.Content)
+	}
+	if result := read(map[string]any{"path": "image.bin"}); !result.IsError || !strings.Contains(result.Content, "二進位") {
+		t.Errorf("二進位檔案 = %q", result.Content)
+	}
+}
+
+func TestWriteToolExplainsMissingParentDirectory(t *testing.T) {
+	root := t.TempDir()
+	arguments := map[string]any{"path": "reports/2026/summary.txt", "content": "內容"}
+	result, err := NewWriteTool(1024).Execute(context.Background(), fileInvocation(root, "file_write", arguments), nil)
+	if err != nil || !result.IsError || !strings.Contains(result.Content, "reports/2026 不存在") || !strings.Contains(result.Content, "create_parent=true") {
+		t.Fatalf("缺少目錄的說明 = %+v，%v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "reports")); !os.IsNotExist(err) {
+		t.Fatalf("未要求時不應建立目錄：%v", err)
+	}
+	arguments["create_parent"] = true
+	if result, err = NewWriteTool(1024).Execute(context.Background(), fileInvocation(root, "file_write", arguments), nil); err != nil || result.IsError {
+		t.Fatalf("依說明重試仍失敗：%+v，%v", result, err)
 	}
 }

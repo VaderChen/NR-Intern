@@ -49,7 +49,7 @@ func BenchmarkFunctionRunRetention(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if r.pruneLocked() {
+				if len(r.pruneLocked()) > 0 {
 					b.Fatal("執行中的 Run 不應被淘汰")
 				}
 			}

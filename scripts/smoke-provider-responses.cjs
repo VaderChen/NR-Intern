@@ -13,9 +13,9 @@ const $ = id => {
   });
   return elements.get(id);
 };
-const context = vm.createContext({ $ });
+const context = vm.createContext({ $, URL });
 for (const [start, end] of [
-  ['function renderProviderResponseFields()', 'function renderProviderTypeFields('],
+  ['function providerOffersFastMode()', 'function renderProviderTypeFields('],
   ['function providerSettingFormValue()', 'function providerSettingsPayload('],
 ]) {
   const begin = source.indexOf(start), finish = source.indexOf(end, begin);

@@ -3,11 +3,12 @@ package filestore
 import (
 	"AgenticService/src/domain"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,12 +31,13 @@ type RunRepository struct {
 	protected map[string]bool
 	// pruned 記下被淘汰的 run，讓呼叫端有機會清掉對應的事件檔。
 	pruned []string
-}
-
-type runFile struct {
-	Version int                         `json:"version"`
-	Runs    map[string]domain.Run       `json:"runs"`
-	Usage   map[string]runUsageSnapshot `json:"usage,omitempty"`
+	// revision 是目前 runs.json 的識別碼，空字串代表還沒有這份檔案或由舊版本寫出；journaled 是異動檔目前的
+	// 大小，負值代表內容不明。兩者都會讓下次改為重寫整份。見 run_journal.go。
+	revision  string
+	journaled int64
+	// places 是已保存的 Run 在檔案中的位置，reasoning 是只在目前程序保留的思考內容。見 run_content.go。
+	places    map[string]runPlace
+	reasoning map[string]string
 }
 
 // 只保留統計所需欄位，不延長提示、工具參數或結果本文的保留期。
@@ -60,12 +62,14 @@ func NewRunRepository(dataDir string) (*RunRepository, error) {
 		usage:     map[string]runUsageSnapshot{},
 		retention: defaultRunRetention,
 		protected: map[string]bool{},
+		places:    map[string]runPlace{},
+		reasoning: map[string]string{},
 	}
 	if err := repository.load(); err != nil {
 		return nil, err
 	}
-	changed := repository.markInterruptedRuns()
-	if repository.pruneLocked() {
+	changed := repository.markInterruptedRuns() || repository.journaled < 0
+	if len(repository.pruneLocked()) > 0 {
 		changed = true
 	}
 	if changed {
@@ -106,22 +110,19 @@ func volatileRun(run domain.Run) bool {
 	return domain.EphemeralProjectCodeFromID(run.SessionID) != ""
 }
 
-// pruneLocked 把 run 數量壓回上限，最舊的先淘汰。回傳是否有變動。
+// pruneLocked 把 run 數量壓回上限，最舊的先淘汰。回傳被淘汰的項目。
 //
 // 揮發與持久分兩組各自計算上限。混在一起算的話，根本不會落地的 run 會把該落地
 // 的擠出 runs.json——使用者在隔離專案跑得越多，一般專案的歷史消失得越快，而且
 // 完全看不出原因。分開之後兩邊互不影響，揮發那組也仍有上限，不會無限成長。
-func (r *RunRepository) pruneLocked() bool {
+func (r *RunRepository) pruneLocked() []domain.Run {
 	if r.retention <= 0 || len(r.runs) <= r.retention {
-		return false
+		return nil
 	}
-	before := len(r.pruned)
-	r.pruneGroupLocked(false)
-	r.pruneGroupLocked(true)
-	return len(r.pruned) > before
+	return append(r.pruneGroupLocked(false), r.pruneGroupLocked(true)...)
 }
 
-func (r *RunRepository) pruneGroupLocked(volatile bool) {
+func (r *RunRepository) pruneGroupLocked(volatile bool) (removed []domain.Run) {
 	count, eligible := 0, 0
 	for _, run := range r.runs {
 		if volatileRun(run) != volatile {
@@ -133,7 +134,7 @@ func (r *RunRepository) pruneGroupLocked(volatile bool) {
 		}
 	}
 	if count <= r.retention || eligible == 0 {
-		return
+		return nil
 	}
 	// 配額包含所有狀態，但排序只需要可淘汰紀錄的 ID 與建立時間。
 	type candidate struct {
@@ -157,10 +158,14 @@ func (r *RunRepository) pruneGroupLocked(volatile bool) {
 		if excess <= 0 {
 			break
 		}
+		if value, ok := r.runs[run.ID]; ok {
+			removed = append(removed, value)
+		}
 		delete(r.runs, run.ID)
 		r.pruned = append(r.pruned, run.ID)
 		excess--
 	}
+	return removed
 }
 
 func (r *RunRepository) ProtectRun(id string) {
@@ -176,6 +181,7 @@ func (r *RunRepository) ReleaseRun(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.protected, id)
+	r.coolLocked(id)
 	// 留待下一次 Save 整理，釋放生命週期保護本身不觸發不可回報的磁碟寫入。
 }
 
@@ -203,48 +209,87 @@ func (r *RunRepository) Save(ctx context.Context, run domain.Run) error {
 			run.Usage = &usage
 		}
 	}
-	// 候選狀態與已提交狀態分離；磁碟失敗必須連淘汰清單一起回復。
-	previousRuns, previousUsage, previousPruned := r.runs, r.usage, r.pruned
-	r.runs = make(map[string]domain.Run, len(previousRuns)+1)
-	for id, value := range previousRuns {
-		r.runs[id] = value
-	}
-	r.usage = make(map[string]runUsageSnapshot, len(previousUsage)+1)
-	for id, value := range previousUsage {
-		r.usage[id] = value
-	}
-	r.pruned = append([]string(nil), previousPruned...)
+	previousRun, hadRun := r.runs[run.ID]
+	previousUsage, hadUsage := r.usage[run.ID]
+	previousPlace, hadPlace := r.places[run.ID]
 	r.runs[run.ID] = cloneRun(run)
-	if run.Usage != nil {
-		r.usage[run.ID] = runUsageSnapshot{SessionID: run.SessionID, Usage: cloneUsage(*run.Usage)}
-	}
-	r.pruneLocked()
-	if err := r.persistLocked(); err != nil {
-		r.runs, r.usage, r.pruned = previousRuns, previousUsage, previousPruned
+	delete(r.places, run.ID) // 先前保存的內容不再適用。
+	r.rememberUsage(run)
+	prunedBefore := len(r.pruned)
+	removed := r.pruneLocked()
+	if err := r.commitLocked(run, removed); err != nil {
+		// 磁碟失敗時回復受影響的項目，必須連淘汰清單一起回復。
+		r.pruned = r.pruned[:prunedBefore]
+		for _, value := range removed {
+			r.runs[value.ID] = value
+		}
+		restoreEntry(r.runs, run.ID, previousRun, hadRun)
+		restoreEntry(r.usage, run.ID, previousUsage, hadUsage)
+		restoreEntry(r.places, run.ID, previousPlace, hadPlace)
 		return err
 	}
+	for _, value := range removed {
+		delete(r.places, value.ID)
+		delete(r.reasoning, value.ID)
+	}
+	r.coolLocked(run.ID)
 	return nil
+}
+
+func restoreEntry[T any](values map[string]T, id string, previous T, existed bool) {
+	if existed {
+		values[id] = previous
+	} else {
+		delete(values, id)
+	}
 }
 
 func (r *RunRepository) Get(_ context.Context, id string) (domain.Run, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	run, ok := r.runs[strings.TrimSpace(id)]
-	if !ok {
+	id = strings.TrimSpace(id)
+	if _, ok := r.runs[id]; !ok {
 		return domain.Run{}, fmt.Errorf("%w: run %q", domain.ErrNotFound, id)
 	}
-	return cloneRun(run), nil
+	files := r.files()
+	defer files.close()
+	return r.loadLocked(id, files)
 }
 
 func (r *RunRepository) List(_ context.Context, sessionID string) ([]domain.Run, error) {
+	return r.list(sessionID, nil, true)
+}
+
+// ListByStatus 見 ports.RunStatusLister。
+func (r *RunRepository) ListByStatus(_ context.Context, sessionID string, statuses []domain.RunStatus) ([]domain.Run, error) {
+	return r.list(sessionID, statuses, true)
+}
+
+// ListStates 見 ports.RunStateLister。
+func (r *RunRepository) ListStates(_ context.Context, sessionID string) ([]domain.Run, error) {
+	return r.list(sessionID, nil, false)
+}
+
+func (r *RunRepository) list(sessionID string, statuses []domain.RunStatus, content bool) ([]domain.Run, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	items := make([]domain.Run, 0, len(r.runs))
-	for _, run := range r.runs {
-		if sessionID != "" && run.SessionID != sessionID {
+	files := r.files()
+	defer files.close()
+	items := []domain.Run{}
+	for id, run := range r.runs {
+		if sessionID != "" && run.SessionID != sessionID || len(statuses) > 0 && !slices.Contains(statuses, run.Status) {
 			continue
 		}
-		items = append(items, cloneRun(run))
+		if !content {
+			run.Input, run.Result = "", nil
+			run = cloneRun(run)
+		} else {
+			var err error
+			if run, err = r.loadLocked(id, files); err != nil {
+				return nil, err
+			}
+		}
+		items = append(items, run)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.After(items[j].CreatedAt) })
 	return items, nil
@@ -271,12 +316,34 @@ func (r *RunRepository) ListSessionRunUsage(ctx context.Context, sessionID strin
 	return values, nil
 }
 
+// ListRunUsageBySession 見 ports.RunUsageBySessionReader。
+func (r *RunRepository) ListRunUsageBySession(ctx context.Context) (map[string][]domain.RunUsage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	ids := make([]string, 0, len(r.usage))
+	for id := range r.usage {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	values := make(map[string][]domain.RunUsage)
+	for _, id := range ids {
+		value := r.usage[id]
+		values[value.SessionID] = append(values[value.SessionID], cloneUsage(value.Usage))
+	}
+	return values, nil
+}
+
 func (r *RunRepository) FindByIdempotencyKey(_ context.Context, sessionID string, key string) (domain.Run, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, run := range r.runs {
+	for id, run := range r.runs {
 		if run.SessionID == sessionID && run.IdempotencyKey == key {
-			return cloneRun(run), nil
+			files := r.files()
+			defer files.close()
+			return r.loadLocked(id, files)
 		}
 	}
 	return domain.Run{}, fmt.Errorf("%w: idempotency key", domain.ErrNotFound)
@@ -294,111 +361,107 @@ func (r *RunRepository) DeleteSession(ctx context.Context, sessionID string) ([]
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	previous := make(map[string]domain.Run, len(r.runs))
-	for id, run := range r.runs {
-		previous[id] = cloneRun(run)
-	}
-	previousUsage := r.usage
-	r.usage = make(map[string]runUsageSnapshot, len(previousUsage))
-	for id, value := range previousUsage {
-		if value.SessionID != sessionID {
-			r.usage[id] = value
-		}
-	}
 	deleted := []string{}
+	previous, previousUsage := map[string]domain.Run{}, map[string]runUsageSnapshot{}
 	for id, run := range r.runs {
-		if run.SessionID != sessionID {
-			continue
+		if run.SessionID == sessionID {
+			previous[id] = run
+			deleted = append(deleted, id)
+			delete(r.runs, id)
 		}
-		deleted = append(deleted, id)
-		delete(r.runs, id)
 	}
-	if len(deleted) == 0 && len(r.usage) == len(previousUsage) {
+	for id, value := range r.usage {
+		if value.SessionID == sessionID {
+			previousUsage[id] = value
+			delete(r.usage, id)
+		}
+	}
+	if len(deleted) > 0 || len(previousUsage) > 0 {
+		if err := r.persistLocked(); err != nil {
+			maps.Copy(r.runs, previous)
+			maps.Copy(r.usage, previousUsage)
+			return nil, err
+		}
+		for _, id := range deleted {
+			delete(r.reasoning, id)
+		}
+	}
+	// 已併回的異動檔也含提問與回覆本文，刪除對話時不可留下；先前沒有刪除成功的，這裡再試一次。
+	if r.journaled == 0 {
+		if err := r.removeJournalLocked(); err != nil {
+			return nil, err
+		}
+	}
+	if len(deleted) == 0 {
 		return nil, nil
-	}
-	if err := r.persistLocked(); err != nil {
-		r.runs = previous
-		r.usage = previousUsage
-		return nil, err
 	}
 	sort.Strings(deleted)
 	return deleted, nil
 }
 
 func (r *RunRepository) load() error {
-	data, err := os.ReadFile(r.filePath)
+	file, err := os.Open(r.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("read run store: %w", err)
 	}
-	var snapshot runFile
-	if err := json.Unmarshal(data, &snapshot); err != nil {
+	defer file.Close()
+	if r.revision, err = readRunFile(file, r.addStored, r.usage); err != nil {
 		return fmt.Errorf("decode run store: %w", err)
 	}
-	if snapshot.Runs != nil {
-		r.runs = snapshot.Runs
-	}
-	if snapshot.Usage != nil {
-		r.usage = snapshot.Usage
-	}
 	// 舊格式只能遷移尚存的快照，已被舊版本淘汰的 token 不可臆測補回。
-	for id, run := range r.runs {
-		if run.Usage != nil {
-			r.usage[id] = runUsageSnapshot{SessionID: run.SessionID, Usage: cloneUsage(*run.Usage)}
-		}
-	}
-	return nil
-}
-
-// persistableRunsLocked 回傳可以寫進 runs.json 的 run。
-//
-// 記憶體隔離對話的 run 一律不落地。runs.json 是單一檔案、每次 Save 整份重寫，
-// 沒辦法像 session 那樣按根目錄分流；而 Run.Input 存的是使用者提問原文，正是
-// 這個功能最不想留在硬碟上的東西。留在記憶體裡不影響本次執行期間的任何讀取，
-// 程序結束就消失——RAM disk 上的對話本來也活不過重啟，語意一致。
-//
-// 沒有隔離 run 時直接回傳原 map，避免每次 Save 都多複製一份。
-func (r *RunRepository) persistableRunsLocked() map[string]domain.Run {
-	volatile := 0
 	for _, run := range r.runs {
-		if volatileRun(run) {
-			volatile++
-		}
+		r.rememberUsage(run)
 	}
-	if volatile == 0 {
-		return r.runs
-	}
-	values := make(map[string]domain.Run, len(r.runs)-volatile)
-	for id, run := range r.runs {
-		if volatileRun(run) {
-			continue
-		}
-		values[id] = run
-	}
-	return values
+	return r.replayJournal()
 }
 
+// addStored 加入一筆從檔案讀取的 Run。
+func (r *RunRepository) addStored(id string, run domain.Run, place runPlace) {
+	delete(r.places, id)
+	if run.Result == nil || run.Result.Message.Reasoning == "" && run.Result.Message.Continuation == nil {
+		r.places[id] = place
+	} else {
+		// 舊檔案可能含有思考內容與續接狀態；不記位置，下次就會重新編碼而不是原樣搬移。
+		run, _ = persistedRun(run)
+	}
+	r.runs[id] = run
+	r.coolLocked(id)
+}
+
+func (r *RunRepository) rememberUsage(run domain.Run) {
+	if run.Usage != nil {
+		r.usage[run.ID] = runUsageSnapshot{SessionID: run.SessionID, Usage: cloneUsage(*run.Usage)}
+	}
+}
+
+// persistLocked 重寫整份 runs.json 並清除異動檔。
 func (r *RunRepository) persistLocked() error {
-	usage := make(map[string]runUsageSnapshot)
-	for id, value := range r.usage {
-		if domain.EphemeralProjectCodeFromID(value.SessionID) == "" {
-			usage[id] = value
-		}
-	}
-	data, err := json.MarshalIndent(runFile{Version: 2, Runs: r.persistableRunsLocked(), Usage: usage}, "", "  ")
+	temporary, revision := r.filePath+".tmp", domain.NewID("rev")
+	files := r.files()
+	places, err := createRunFile(temporary, revision, r.runs, r.usage, func(id string) ([]byte, error) { return r.storedLocked(id, files) })
+	files.close() // Windows 無法取代仍開啟的檔案。
 	if err != nil {
-		return fmt.Errorf("encode run store: %w", err)
-	}
-	temporary := r.filePath + ".tmp"
-	if err := os.WriteFile(temporary, data, 0o640); err != nil {
+		_ = os.Remove(temporary)
 		return fmt.Errorf("write run store: %w", err)
 	}
 	if err := replaceFile(temporary, r.filePath); err != nil {
 		_ = os.Remove(temporary)
 		return fmt.Errorf("replace run store: %w", err)
 	}
+	r.revision, r.journaled = revision, 0
+	for id, place := range places {
+		place.cold = r.places[id].cold
+		places[id] = place
+	}
+	r.places = places
+	for id := range places {
+		r.coolLocked(id)
+	}
+	// 沒有刪除成功也不影響內容：識別碼已不相符，讀取時會忽略，下次寫入前清空。
+	_ = r.removeJournalLocked()
 	return nil
 }
 

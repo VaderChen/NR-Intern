@@ -82,6 +82,11 @@ func (t *SearchTool) Execute(ctx context.Context, invocation tools.Invocation, _
 	return jsonExecution(invocation.Call, map[string]any{"count": len(values), "memories": values})
 }
 
+// DefinitionVersion 隨回憶空間設定改變，說明文字才會跟著更新。
+func (t *RememberTool) DefinitionVersion() string {
+	return rememberDescription(t != nil && t.Memory.SpaceEnabled())
+}
+
 func (t *RememberTool) Definition() domain.ToolDefinition {
 	return domain.ToolDefinition{
 		Name:         "memory_remember",
@@ -205,7 +210,7 @@ func memoryKinds() []string {
 }
 
 func jsonExecution(call domain.ToolCall, value any) (domain.ToolExecution, error) {
-	data, err := json.MarshalIndent(value, "", "  ")
+	data, err := json.Marshal(value)
 	if err != nil {
 		return domain.ToolExecution{}, err
 	}

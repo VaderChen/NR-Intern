@@ -16,7 +16,7 @@ func TestDescribeChatMessagesMarksEmptyToolResults(t *testing.T) {
 			{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call_abcdefghijkl", Name: "file_read"}}},
 			{Role: "tool", ToolCallID: "call_abcdefghijkl", Content: "檔案內容"},
 		},
-	})
+	}, nil)
 	shape := DescribeChatMessages(messages)
 	if !strings.Contains(shape, "calls:1/call_abcde") {
 		t.Fatalf("工具呼叫沒有出現在摘要裡：%s", shape)
@@ -36,7 +36,7 @@ func TestDescribeChatMessagesCarriesNoContent(t *testing.T) {
 			{Role: "assistant", Content: "助理的回答"},
 		},
 		UserPrompt: "這一輪的問題",
-	})
+	}, nil)
 	shape := DescribeChatMessages(messages)
 	for _, secret := range []string{"系統祕密", "使用者的機密資料", "助理的回答", "這一輪的問題"} {
 		if strings.Contains(shape, secret) {
@@ -58,7 +58,7 @@ func TestDescribeChatMessagesReportsEmptyWhenNothingWasSubstituted(t *testing.T)
 			{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call_1", Name: "file_read"}}},
 			{Role: "tool", ToolCallID: "call_1", Content: ""},
 		},
-	})
+	}, nil)
 	if shape := DescribeChatMessages(substituted); !strings.Contains(shape, "out/call_1/set") {
 		t.Fatalf("代換後送出的工具結果不該是空的：%s", shape)
 	}

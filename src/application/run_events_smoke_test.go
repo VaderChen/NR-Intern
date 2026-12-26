@@ -139,12 +139,12 @@ func TestTerminalEventFailureWakesAndRepairsWithoutReplaySmoke(t *testing.T) {
 					t.Fatal("終態落盤後未喚醒等待者")
 				}
 				for i := 0; i < 3; i++ {
-					current, events, err := s.ReadRunEventBatch(context.Background(), run.ID, 0)
+					current, events, _, err := s.ReadRunEventBatch(context.Background(), run.ID, 0)
 					if err != nil || current.Status != status || len(events) != 1 || events[0].Type != "run."+string(status) {
 						t.Fatalf("終態補齊不正確：%+v %v", events, err)
 					}
 				}
-				_, events, err := s.ReadRunEventBatch(context.Background(), run.ID, 1)
+				_, events, _, err := s.ReadRunEventBatch(context.Background(), run.ID, 1)
 				if err != nil || len(events) != 0 {
 					t.Fatalf("已收到終態卻重複補寫：%v %v", events, err)
 				}
@@ -203,14 +203,14 @@ func TestTerminalRepairRechecksDeletedRunSmoke(t *testing.T) {
 	if err := s.runs.Save(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.readRunEventBatch(context.Background(), run.ID, 0, false); !errors.Is(err, errMissingTerminalEvent) {
+	if _, _, _, err := s.readRunEventBatch(context.Background(), run.ID, 0, false); !errors.Is(err, errMissingTerminalEvent) {
 		t.Fatal("未辨識缺少終態", err)
 	}
 	// 模擬第一階段讀取後，Session 刪除先取得准入鎖。
 	if err := s.DeleteSession(context.Background(), run.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.ReadRunEventBatch(context.Background(), run.ID, 0); !errors.Is(err, domain.ErrNotFound) {
+	if _, _, _, err := s.ReadRunEventBatch(context.Background(), run.ID, 0); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatal("已刪除 Run 被修復", err)
 	}
 	if events, err := store.List(context.Background(), run.ID, 0); err != nil || len(events) != 0 {

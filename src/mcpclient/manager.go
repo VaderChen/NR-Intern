@@ -85,12 +85,14 @@ type serverState struct {
 	lastUsedAt  time.Time
 	tools       map[string]resolvedTool
 	// available 是 Server 回報的完整工具清單（含未公開的），供管理介面挑選。
-	available     []ToolInfo
-	toolsDirty    bool
-	status        string
-	lastError     string
-	updatedAt     time.Time
-	contractScope string
+	available  []ToolInfo
+	toolsDirty bool
+	// resourceLinked 表示工具曾回傳資源連結；資源不一定會出現在 Server 的清單中。
+	resourceLinked bool
+	status         string
+	lastError      string
+	updatedAt      time.Time
+	contractScope  string
 }
 
 type Manager struct {

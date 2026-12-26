@@ -9,7 +9,7 @@ import (
 	"AgenticService/src/domain"
 )
 
-// runs.json 每次 Save 都整份重寫；沒有上限，寫入成本就正比於歷來 run 總數。
+// runs.json 啟動時整份讀取、整理時整份重寫；沒有上限，成本就正比於歷來 run 總數。
 func TestRunRetentionCapsTheStore(t *testing.T) {
 	repository, err := NewRunRepository(t.TempDir())
 	if err != nil {

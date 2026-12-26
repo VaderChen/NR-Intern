@@ -175,12 +175,19 @@ func (s *Service) executeRun(ctx context.Context, engine ports.AgentEngine, sess
 	s.notifyRunFinished(run)
 }
 
+// classifyRunFailure 決定 Run 的錯誤碼，以及使用者能否由原訊息建立新的 Run。
+//
+// Provider 失敗一律保留重試入口：金鑰、額度與模型都能在修正設定後以原訊息重跑，
+// 系統本身不會因此自動重送。
 func classifyRunFailure(cause error) (code string, retryable bool) {
+	kind := domain.ClassifyProviderFailure(cause)
 	switch {
-	case errors.Is(cause, domain.ErrProviderProtocol):
-		return "provider_protocol_incompatible", false
+	case kind == domain.ProviderProtocolIncompatible:
+		return kind, false
 	case errors.Is(cause, domain.ErrInvalidInput):
 		return "invalid_input", false
+	case kind != "":
+		return kind, true
 	default:
 		return "agent_run_failed", true
 	}
@@ -272,26 +279,34 @@ func (s *Service) finishFailed(run domain.Run, code string, cause error, retryab
 // reconcileTerminalEvents 補齊伺服器重啟或先前事件寫入失敗留下的終止事件，
 // 讓任何 terminal Run 的 durable event log 都能自行說明最終狀態。
 func (s *Service) reconcileTerminalEvents(ctx context.Context) error {
-	runs, err := s.runs.List(ctx, "")
+	runs, err := s.ListRunStates(ctx, "")
 	if err != nil {
 		return err
 	}
-	for _, run := range runs {
+	stored := s.storedEventRuns()
+	for index, run := range runs {
 		if !terminalRun(run.Status) {
 			continue
 		}
-		values, err := s.events.List(ctx, run.ID, 0)
+		// 超過保留數量又沒有事件檔，表示已依保留期清除；補寫只會在稍後的清理再次刪掉。
+		// 真的有人讀取時，ReadRunEventBatch 仍會補齊。
+		if index >= RunEventRetention && stored != nil && !stored[run.ID] {
+			continue
+		}
+		// 只看末筆，啟動時間不隨歷史事件總量增加；完整驗證留到實際讀取或續寫該 Run 時。
+		last, err := s.lastRunEvent(ctx, run.ID)
 		if err != nil {
 			s.logger.Error("run event log unavailable; isolating this run", "run_id", run.ID, "error", err)
 			continue
 		}
-		if len(values) > 0 && terminalEvent(values[len(values)-1].Type) {
-			s.eventSequences.Store(run.ID, values[len(values)-1].Sequence)
+		sequence := last.Sequence
+		if terminalEvent(last.Type) {
+			s.eventSequences.Store(run.ID, sequence)
 			continue
 		}
-		sequence := int64(0)
-		if len(values) > 0 {
-			sequence = values[len(values)-1].Sequence
+		if run, err = s.runs.Get(ctx, run.ID); err != nil {
+			s.logger.Error("run record unavailable; isolating this run", "run_id", runs[index].ID, "error", err)
+			continue
 		}
 		payload := map[string]any{"status": run.Status}
 		if run.Result != nil {
@@ -313,6 +328,24 @@ func (s *Service) reconcileTerminalEvents(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// storedEventRuns 回傳仍有事件檔的 Run；儲存層無法列出時為 nil。
+func (s *Service) storedEventRuns() map[string]bool {
+	lister, ok := s.events.(ports.RunEventLister)
+	if !ok {
+		return nil
+	}
+	ids, err := lister.ListRunIDs()
+	if err != nil {
+		s.logger.Warn("could not list run event logs", "error", err)
+		return nil
+	}
+	stored := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		stored[id] = true
+	}
+	return stored
 }
 
 func terminalEvent(eventType string) bool {

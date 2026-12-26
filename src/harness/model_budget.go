@@ -18,7 +18,10 @@ func streamWithBudget(ctx context.Context, model ports.Model, request domain.Mod
 	if tracker.tokensExceeded() != nil {
 		return domain.ModelResponse{}, errRunBudgetTokens
 	}
-	input := counter.EstimateText(joinPromptSections(request.SystemPrompt, request.HostPrompt, request.ToolPrompt, request.PhasePrompt, request.ContextPrompt, request.UserPrompt)) + counter.EstimateMessages(request.History) + counter.EstimateTools(request.Tools)
+	input := counter.EstimateMessages(request.History) + counter.EstimateTools(requestDefinitions(request))
+	for _, section := range []string{request.SystemPrompt, request.HostPrompt, request.ToolPrompt, request.PhasePrompt, request.ContextPrompt, request.UserPrompt} {
+		input += counter.EstimateText(section)
+	}
 	limit := tracker.budget.MaxTokens
 	if limit > 0 && tracker.tokens+input >= limit {
 		tracker.tokenStop = tracker.exceeded(domain.RunBudgetResourceTokens, int64(limit), int64(tracker.tokens+input))
@@ -43,11 +46,12 @@ func streamWithBudget(ctx context.Context, model ports.Model, request domain.Mod
 			}
 			output.append(event.Delta)
 		}
-		consumed := max(input+output.total(), streamed.Total())
-		if limit > 0 && tracker.tokens+consumed >= limit {
-			tracker.tokenStop = tracker.exceeded(domain.RunBudgetResourceTokens, int64(limit), int64(tracker.tokens+consumed))
-			cancel()
-			return errRunBudgetTokens
+		if limit > 0 {
+			if consumed := max(input+output.total(), streamed.Total()); tracker.tokens+consumed >= limit {
+				tracker.tokenStop = tracker.exceeded(domain.RunBudgetResourceTokens, int64(limit), int64(tracker.tokens+consumed))
+				cancel()
+				return errRunBudgetTokens
+			}
 		}
 		if sink != nil {
 			return sink(event)
@@ -76,13 +80,11 @@ func streamWithBudget(ctx context.Context, model ports.Model, request domain.Mod
 		modelID = request.Model
 	}
 	if usage.Total() > 0 {
-		key := providerID + "\x00" + modelID
-		value := tracker.byModel[key]
-		value.ProviderID, value.Model = providerID, modelID
-		value.InputTokens += usage.InputTokens
-		value.OutputTokens += usage.OutputTokens
-		value.TotalTokens += usage.Total()
-		tracker.byModel[key] = value
+		tracker.addModelUsage(domain.RunUsage{
+			ProviderID: providerID, Model: modelID, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
+			TotalTokens: usage.Total(), CacheReadTokens: usage.CacheReadTokens, CacheWriteTokens: usage.CacheWriteTokens,
+			Fast: usage.Fast, WebSearches: usage.WebSearches,
+		})
 	}
 	if tracker.tokenStop != nil {
 		return response, errors.Join(errRunBudgetTokens, err)

@@ -187,7 +187,7 @@ func (t *PDFPagesTool) executeCompose(ctx context.Context, invocation tools.Invo
 	if int64(len(data)) > t.MaxDocumentBytes {
 		return documentFailure(invocation.Call, fmt.Sprintf("composed PDF exceeds the %d byte safety limit", t.MaxDocumentBytes)), nil
 	}
-	if err := toolutil.AtomicWriteFile(outputPath, data, 0o640, request.Overwrite); err != nil {
+	if err := toolutil.AtomicWriteFile(outputPath, data, 0o640, request.Overwrite, invocation.BeforeWrite); err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
 	inputPaths := make([]string, len(sources))
@@ -259,7 +259,7 @@ func (t *PDFPagesTool) executeSplit(ctx context.Context, invocation tools.Invoca
 	}
 	outputPaths := make([]string, 0, len(artifacts))
 	for _, artifact := range artifacts {
-		if writeErr := toolutil.AtomicWriteFile(artifact.Path, artifact.Data, 0o640, request.Overwrite); writeErr != nil {
+		if writeErr := toolutil.AtomicWriteFile(artifact.Path, artifact.Data, 0o640, request.Overwrite, invocation.BeforeWrite); writeErr != nil {
 			return documentFailure(invocation.Call, writeErr.Error()), nil
 		}
 		outputPaths = append(outputPaths, toolutil.DisplayPathInRoots(invocation.SandboxRoots(), artifact.Path))

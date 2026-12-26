@@ -88,3 +88,26 @@ func TestZeroValueCounterFallsBackToDefaults(t *testing.T) {
 		t.Fatalf("estimate = %d, want %d", got, want)
 	}
 }
+
+func TestEstimateToolsReusesOnlyIdenticalContracts(t *testing.T) {
+	counter := NewHeuristicCounter()
+	definition := func(contract, text string) domain.ToolDefinition {
+		return domain.ToolDefinition{Name: "tool", Description: "說明", ContractID: contract, InputSchema: map[string]any{"type": "object", "description": text}}
+	}
+	short, long := definition("", "短"), definition("", strings.Repeat("很長的說明", 100))
+	wantShort, wantLong := counter.EstimateTools([]domain.ToolDefinition{short}), counter.EstimateTools([]domain.ToolDefinition{long})
+	if wantLong <= wantShort+400 {
+		t.Fatalf("估算不合理：%d %d", wantShort, wantLong)
+	}
+	short.ContractID, long.ContractID = "contract-short", "contract-long"
+	for range 2 {
+		if got := counter.EstimateTools([]domain.ToolDefinition{short, long}); got != counter.EstimateTools([]domain.ToolDefinition{definition("", "短"), definition("", strings.Repeat("很長的說明", 100))}) {
+			t.Fatalf("沿用後的估算不同：%d", got)
+		}
+	}
+	// 權重不同的計數器不能共用結果。
+	heavy := &HeuristicCounter{CJKTokensPerRune: 2, ASCIITokensPerRune: 0.25, OtherTokensPerRune: 0.5, MessageOverhead: 4, ToolCallOverhead: 10, ToolDefinitionOverhead: 8}
+	if got := heavy.EstimateTools([]domain.ToolDefinition{long}); got < wantLong+400 {
+		t.Fatalf("不同權重沿用了舊結果：%d", got)
+	}
+}

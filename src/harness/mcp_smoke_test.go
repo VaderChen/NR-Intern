@@ -394,77 +394,32 @@ func TestSmokeMCPToolCatalogReportsConnectionState(t *testing.T) {
 	}
 }
 
-// 這是使用者實際遇到的情況：模型只輸出「我會先確認⋯⋯再讀取⋯⋯」的計畫，
-// 一個工具都沒呼叫。Harness 不能把這種承諾當成最終回答交出去。
-func TestSmokePromiseWithoutToolCallIsChallenged(t *testing.T) {
+// 工具可用不代表每個要求都必須呼叫工具；招呼與一般說明應直接完成。
+func TestSmokeToollessAnswerRemainsFinal(t *testing.T) {
 	server := newSmokeMCPServer(t)
 	runtime := newSmokeToolRuntime(t, server)
 	session := smokeSession(t)
-	name := mcpToolName(t, runtime, session)
-
 	sessions := newMemorySessions(session)
-	model := &scriptedModel{responses: []domain.ModelResponse{
-		{Content: "我會先確認 mars-mes 可用的製令查詢能力，再讀取目前製令資料並統計筆數。"},
-		{Content: instruction(name, map[string]any{"status": "released"})},
-		{Content: "目前製令共 42 筆。"},
-	}}
+	model := &scriptedModel{responses: []domain.ModelResponse{{Content: "你好！請告訴我需要什麼協助。"}}}
 	runner := smokeRunner(sessions, model, runtime)
 	runner.MaxCompletionChecks = 1
-
-	checks := 0
-	result, err := runner.Run(context.Background(), Input{RunID: "run_promise", Session: session, UserInput: "使用 mars-mes 這個 MCP，給我當前的製令數量"}, func(event domain.EngineEvent) error {
-		if event.Type == "run.completion_check" && event.Payload["reason"] == "no_tool_executed" {
-			checks++
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if checks != 1 {
-		t.Fatalf("completion checks = %d, want exactly one push-back", checks)
-	}
-	if server.calls.Load() != 1 {
-		t.Fatalf("MCP server calls = %d; the promise never turned into an actual call", server.calls.Load())
-	}
-	if result.Message.Content != "目前製令共 42 筆。" {
-		t.Fatalf("final answer = %q", result.Message.Content)
-	}
-}
-
-// 追問額度必須有界：模型堅持不呼叫工具時，Harness 只追問一次就收尾，
-// 不能變成無限來回。
-func TestSmokeToollessChallengeHappensOnlyOnce(t *testing.T) {
-	server := newSmokeMCPServer(t)
-	runtime := newSmokeToolRuntime(t, server)
-	session := smokeSession(t)
-
-	sessions := newMemorySessions(session)
-	model := &scriptedModel{responses: []domain.ModelResponse{
-		{Content: "我會先確認可用的查詢能力。"},
-		{Content: "我還是先說明一下計畫。"},
-	}}
-	runner := smokeRunner(sessions, model, runtime)
-	runner.MaxCompletionChecks = 1
-
-	checks := 0
-	result, err := runner.Run(context.Background(), Input{RunID: "run_promise_twice", Session: session, UserInput: "查一下"}, func(event domain.EngineEvent) error {
+	result, err := runner.Run(context.Background(), Input{Session: session, UserInput: "HELLO"}, func(event domain.EngineEvent) error {
 		if event.Type == "run.completion_check" {
-			checks++
+			t.Error("一般回答不應強制追問")
 		}
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatal(err)
 	}
-	if checks != 1 {
-		t.Fatalf("completion checks = %d, want 1", checks)
+	if len(model.requests) != 1 || result.Message.Content != "你好！請告訴我需要什麼協助。" {
+		t.Fatalf("非預期回覆：%+v，請求數 %d", result.Message, len(model.requests))
 	}
-	if result.Message.Content != "我還是先說明一下計畫。" {
-		t.Fatalf("run did not settle after the single check: %q", result.Message.Content)
+	if internal, _ := result.Message.Metadata["internal"].(bool); internal {
+		t.Fatal("最終回答被標為內部訊息")
 	}
 	if server.calls.Load() != 0 {
-		t.Fatalf("MCP server calls = %d, want 0", server.calls.Load())
+		t.Fatal("招呼不應執行工具")
 	}
 }
 
@@ -619,19 +574,15 @@ func TestSmokeUntrustedMCPToolStillRequiresApproval(t *testing.T) {
 	}
 }
 
-// 被完成度閘門追問的那一段只是中間產物。過去它照一般回答寫進 transcript，
-// 使用者就會在對話裡看到兩份幾乎一樣的答案。
-func TestSmokeChallengedAnswerIsNotShownTwice(t *testing.T) {
+// 一般概念說明只顯示一次，不能為了工具可用而強制進入外部查詢。
+func TestSmokeExplanationIsFinalWithoutForcedTools(t *testing.T) {
 	server := newSmokeMCPServer(t)
 	runtime := newSmokeToolRuntime(t, server)
 	session := smokeSession(t)
-	name := mcpToolName(t, runtime, session)
 
 	sessions := newMemorySessions(session)
 	model := &scriptedModel{responses: []domain.ModelResponse{
 		{Content: "「報工單回報」是指現場人員把生產結果回報到系統。"},
-		{Content: instruction(name, map[string]any{"status": "released"})},
-		{Content: "「報工單回報」是指現場人員把生產結果回報到系統，共 42 筆。"},
 	}}
 	runner := smokeRunner(sessions, model, runtime)
 	runner.MaxCompletionChecks = 1
@@ -658,7 +609,7 @@ func TestSmokeChallengedAnswerIsNotShownTwice(t *testing.T) {
 	if visible != 1 {
 		t.Fatalf("使用者看得到 %d 則回答，只應該有最後一則", visible)
 	}
-	if !strings.Contains(result.Message.Content, "42") {
+	if result.Message.Content != "「報工單回報」是指現場人員把生產結果回報到系統。" || len(model.requests) != 1 || server.calls.Load() != 0 {
 		t.Fatalf("final answer = %q", result.Message.Content)
 	}
 }

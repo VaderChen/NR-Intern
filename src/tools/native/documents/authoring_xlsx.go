@@ -3,7 +3,10 @@ package documents
 import (
 	"context"
 	"fmt"
+	"io"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,11 +14,72 @@ import (
 
 var spreadsheetCellReferencePattern = regexp.MustCompile(`(?i)^([A-Z]{1,3})([1-9][0-9]{0,6})$`)
 
+// rowsFromDelimitedUpdates 處理「每筆一列、以 | 分欄」的寫法：
+//
+//	[{"sheet":"明細","value":"批號 | 數量"}, {"sheet":"明細","value":"A-001 | 264"}]
+//
+// 整張工作表都沒有指定位置，而且分欄的列欄數一致時，唯一合理的解讀就是依序成列。沒有 | 的項目
+// 是標題或說明，自成一列。欄數不一致或有任何一筆指定了位置時不處理，照常回報錯誤。
+func rowsFromDelimitedUpdates(updates []cellUpdate) []cellUpdate {
+	type table struct {
+		rows    [][]any
+		columns int
+		invalid bool
+	}
+	tables := map[string]*table{}
+	for _, update := range updates {
+		name := strings.TrimSpace(update.Sheet)
+		current := tables[name]
+		if current == nil {
+			current = &table{}
+			tables[name] = current
+		}
+		text, isText := update.Value.(string)
+		if !isText || strings.TrimSpace(update.Cell+update.Formula) != "" || update.Row != 0 || update.Column != 0 || len(update.Rows) > 0 {
+			current.invalid = true
+			continue
+		}
+		text = strings.TrimSpace(text)
+		if len(text) > 2 && strings.HasPrefix(text, "|") && strings.HasSuffix(text, "|") {
+			text = text[1 : len(text)-1]
+		}
+		parts := strings.Split(text, "|")
+		if len(parts) > 1 {
+			if strings.Trim(text, "|-: ") == "" {
+				continue // Markdown 表頭與內容之間的分隔列。
+			}
+			if current.columns != 0 && current.columns != len(parts) {
+				current.invalid = true
+			}
+			current.columns = len(parts)
+		}
+		row := make([]any, len(parts))
+		for index, part := range parts {
+			row[index] = strings.TrimSpace(part)
+		}
+		current.rows = append(current.rows, row)
+	}
+	result := make([]cellUpdate, 0, len(updates))
+	merged := map[string]bool{}
+	for _, update := range updates {
+		name := strings.TrimSpace(update.Sheet)
+		current := tables[name]
+		if current.invalid || current.columns == 0 {
+			result = append(result, update)
+		} else if !merged[name] {
+			merged[name] = true
+			result = append(result, cellUpdate{Sheet: update.Sheet, Rows: current.rows})
+		}
+	}
+	return result
+}
+
 // sheetsFromCellUpdates 把儲存格清單攤成工作表的列陣列。
 //
 // 工作表順序依第一次出現的先後，欄列大小由最大的儲存格參照決定；沒有被指定的
 // 位置留空。公式（formula）沿用既有的 formulas 對照表。
 func sheetsFromCellUpdates(updates []cellUpdate) ([]spreadsheetSheet, error) {
+	updates = rowsFromDelimitedUpdates(updates)
 	order := []string{}
 	grids := map[string]map[int]map[int]any{}
 	formulas := map[string]map[string]string{}
@@ -112,7 +176,7 @@ func sheetsFromCellUpdates(updates []cellUpdate) ([]spreadsheetSheet, error) {
 		match := spreadsheetCellReferencePattern.FindStringSubmatch(reference)
 		if match == nil {
 			// 錯誤訊息要把可用的寫法講完，模型才修得回來。
-			return nil, fmt.Errorf(`cell_updates[%d]: 位置無法解析（cell=%q）。可用寫法：cell 為 "A1" 或 "Sheet1!A1"；或用 row 與 column（皆為 1 起算的整數）；或 value 直接給儲存格對照表 {"A1": "部門", "B1": "數量"}`, index, update.Cell)
+			return nil, fmt.Errorf(`cell_updates[%d]: 位置無法解析（cell=%q）。可用寫法：cell 為 "A1" 或 "Sheet1!A1"；或用 row 與 column（皆為 1 起算的整數）；或 value 直接給儲存格對照表 {"A1": "部門", "B1": "數量"}。要寫入整張表就改用 sheets：[{"name":"明細","rows":[["部門","數量"],["組裝",12]]}]`, index, update.Cell)
 		}
 		column := columnIndexFromLetters(match[1])
 		row, err := strconv.Atoi(match[2])
@@ -222,6 +286,7 @@ func createXLSX(ctx context.Context, request documentCreateRequest) (authoredDoc
 		"docProps/core.xml": officeCoreProperties(request.Title, request.Subject, request.Author),
 		"xl/styles.xml":     xlsxStyles(),
 	}
+	worksheets := make(map[string]func(io.Writer) error, len(request.Sheets))
 	var workbook strings.Builder
 	var relationships strings.Builder
 	var contentTypes strings.Builder
@@ -245,11 +310,11 @@ func createXLSX(ctx context.Context, request documentCreateRequest) (authoredDoc
 		seenNames[key] = struct{}{}
 		sheetID := index + 1
 		part := fmt.Sprintf("xl/worksheets/sheet%d.xml", sheetID)
-		worksheet, err := buildWorksheet(sheet)
+		worksheet, err := prepareWorksheet(sheet)
 		if err != nil {
 			return authoredDocument{}, fmt.Errorf("sheets[%d]: %w", index, err)
 		}
-		entries[part] = worksheet
+		worksheets[part] = worksheet.write
 		workbook.WriteString(`<sheet name="` + xmlAttributeText(name) + `" sheetId="` + strconv.Itoa(sheetID) + `" r:id="rId` + strconv.Itoa(sheetID) + `"/>`)
 		relationships.WriteString(`<Relationship Id="rId` + strconv.Itoa(sheetID) + `" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet` + strconv.Itoa(sheetID) + `.xml"/>`)
 		contentTypes.WriteString(`<Override PartName="/xl/worksheets/sheet` + strconv.Itoa(sheetID) + `.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`)
@@ -263,15 +328,24 @@ func createXLSX(ctx context.Context, request documentCreateRequest) (authoredDoc
 	entries["xl/_rels/workbook.xml.rels"] = []byte(relationships.String())
 	entries["[Content_Types].xml"] = []byte(contentTypes.String())
 	entries["docProps/app.xml"] = xlsxAppProperties(len(request.Sheets), appTitles.String())
-	data, err := buildOpenXMLPackage(ctx, entries)
+	data, err := buildOpenXMLPackage(ctx, entries, worksheets)
 	if err != nil {
 		return authoredDocument{}, err
 	}
 	return authoredDocument{Data: data, Details: map[string]any{"sheet_count": len(request.Sheets)}}, nil
 }
 
-func buildWorksheet(sheet spreadsheetSheet) ([]byte, error) {
-	cells := map[int]map[int]worksheetCellValue{}
+// worksheetRows 是已檢查過、可以直接寫出的工作表。內容留在原本的列中，寫出時才逐列轉成 XML，
+// 不為每個儲存格另建對照表，也不必先在記憶體中組出整份工作表。
+type worksheetRows struct {
+	sheet     spreadsheetSheet
+	formulas  map[int]map[int]string
+	dimension string
+	columns   string
+}
+
+func prepareWorksheet(sheet spreadsheetSheet) (*worksheetRows, error) {
+	prepared := &worksheetRows{sheet: sheet, formulas: map[int]map[int]string{}}
 	maxRow, maxColumn := 1, 1
 	if len(sheet.Rows) > 1_048_576 {
 		return nil, fmt.Errorf("worksheet exceeds 1,048,576 rows")
@@ -281,19 +355,8 @@ func buildWorksheet(sheet spreadsheetSheet) ([]byte, error) {
 			return nil, fmt.Errorf("row %d exceeds 16,384 columns", rowIndex+1)
 		}
 		for columnIndex, value := range row {
-			if value == nil {
-				continue
-			}
-			rowNumber, columnNumber := rowIndex+1, columnIndex+1
-			if cells[rowNumber] == nil {
-				cells[rowNumber] = map[int]worksheetCellValue{}
-			}
-			cells[rowNumber][columnNumber] = worksheetCellValue{Value: value, Style: boolInt(rowNumber <= sheet.HeaderRows)}
-			if rowNumber > maxRow {
-				maxRow = rowNumber
-			}
-			if columnNumber > maxColumn {
-				maxColumn = columnNumber
+			if value != nil {
+				maxRow, maxColumn = max(maxRow, rowIndex+1), max(maxColumn, columnIndex+1)
 			}
 		}
 	}
@@ -302,84 +365,120 @@ func buildWorksheet(sheet spreadsheetSheet) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("formula cell %q: %w", reference, err)
 		}
-		if cells[row] == nil {
-			cells[row] = map[int]worksheetCellValue{}
+		if prepared.formulas[row] == nil {
+			prepared.formulas[row] = map[int]string{}
 		}
-		value := cells[row][column]
-		value.Formula = strings.TrimPrefix(strings.TrimSpace(formula), "=")
-		value.Style = boolInt(row <= sheet.HeaderRows)
-		cells[row][column] = value
-		if row > maxRow {
-			maxRow = row
-		}
-		if column > maxColumn {
-			maxColumn = column
-		}
+		prepared.formulas[row][column] = strings.TrimPrefix(strings.TrimSpace(formula), "=")
+		maxRow, maxColumn = max(maxRow, row), max(maxColumn, column)
 	}
-	dimension := "A1:" + spreadsheetColumnName(maxColumn) + strconv.Itoa(maxRow)
+	prepared.dimension = "A1:" + spreadsheetColumnName(maxColumn) + strconv.Itoa(maxRow)
 	if maxRow == 1 && maxColumn == 1 {
-		dimension = "A1"
+		prepared.dimension = "A1"
 	}
+	columns, err := worksheetColumns(sheet.ColumnWidths)
+	if err != nil {
+		return nil, err
+	}
+	prepared.columns = columns
+	if sheet.FreezeRows >= 1_048_576 {
+		return nil, fmt.Errorf("freeze_rows exceeds worksheet limit")
+	}
+	return prepared, nil
+}
+
+func worksheetColumns(columnWidths map[string]float64) (string, error) {
+	if len(columnWidths) == 0 {
+		return "", nil
+	}
+	widths := make(map[string]float64, len(columnWidths))
+	keys := make([]string, 0, len(columnWidths))
+	for key, width := range columnWidths {
+		normalized := strings.ToUpper(strings.TrimSpace(key))
+		if _, exists := widths[normalized]; !exists {
+			keys = append(keys, normalized)
+		}
+		widths[normalized] = width
+	}
+	sort.Strings(keys)
 	var output strings.Builder
-	output.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="` + dimension + `"/>`)
-	if len(sheet.ColumnWidths) > 0 {
-		widths := make(map[string]float64, len(sheet.ColumnWidths))
-		keys := make([]string, 0, len(sheet.ColumnWidths))
-		for key, width := range sheet.ColumnWidths {
-			normalized := strings.ToUpper(strings.TrimSpace(key))
-			if _, exists := widths[normalized]; !exists {
-				keys = append(keys, normalized)
-			}
-			widths[normalized] = width
+	output.WriteString(`<cols>`)
+	for _, columnName := range keys {
+		_, column, err := parseSpreadsheetCellReference(columnName + "1")
+		if err != nil {
+			return "", fmt.Errorf("invalid column_widths key %q", columnName)
 		}
-		sort.Strings(keys)
-		output.WriteString(`<cols>`)
-		for _, columnName := range keys {
-			_, column, err := parseSpreadsheetCellReference(columnName + "1")
-			if err != nil {
-				return nil, fmt.Errorf("invalid column_widths key %q", columnName)
-			}
-			width := widths[columnName]
-			if width <= 0 || width > 255 {
-				return nil, fmt.Errorf("column %s width must be between 0 and 255", columnName)
-			}
-			output.WriteString(`<col min="` + strconv.Itoa(column) + `" max="` + strconv.Itoa(column) + `" width="` + strconv.FormatFloat(width, 'f', -1, 64) + `" customWidth="1"/>`)
+		width := widths[columnName]
+		if width <= 0 || width > 255 {
+			return "", fmt.Errorf("column %s width must be between 0 and 255", columnName)
 		}
-		output.WriteString(`</cols>`)
+		output.WriteString(`<col min="` + strconv.Itoa(column) + `" max="` + strconv.Itoa(column) + `" width="` + strconv.FormatFloat(width, 'f', -1, 64) + `" customWidth="1"/>`)
 	}
-	if sheet.FreezeRows > 0 {
-		if sheet.FreezeRows >= 1_048_576 {
-			return nil, fmt.Errorf("freeze_rows exceeds worksheet limit")
-		}
-		output.WriteString(`<sheetViews><sheetView workbookViewId="0"><pane ySplit="` + strconv.Itoa(sheet.FreezeRows) + `" topLeftCell="A` + strconv.Itoa(sheet.FreezeRows+1) + `" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`)
+	output.WriteString(`</cols>`)
+	return output.String(), nil
+}
+
+// write 將工作表逐列寫出；同一個緩衝區重複使用。
+func (w *worksheetRows) write(output io.Writer) error {
+	buffer := make([]byte, 0, 4096)
+	buffer = append(buffer, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="`+w.dimension+`"/>`+w.columns...)
+	if w.sheet.FreezeRows > 0 {
+		buffer = append(buffer, `<sheetViews><sheetView workbookViewId="0"><pane ySplit="`+strconv.Itoa(w.sheet.FreezeRows)+`" topLeftCell="A`+strconv.Itoa(w.sheet.FreezeRows+1)+`" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`...)
 	} else {
-		output.WriteString(`<sheetViews><sheetView workbookViewId="0"/></sheetViews>`)
+		buffer = append(buffer, `<sheetViews><sheetView workbookViewId="0"/></sheetViews>`...)
 	}
-	output.WriteString(`<sheetFormatPr defaultRowHeight="15"/><sheetData>`)
-	rowNumbers := make([]int, 0, len(cells))
-	for row := range cells {
-		rowNumbers = append(rowNumbers, row)
-	}
-	sort.Ints(rowNumbers)
-	for _, row := range rowNumbers {
-		output.WriteString(`<row r="` + strconv.Itoa(row) + `">`)
-		columns := make([]int, 0, len(cells[row]))
-		for column := range cells[row] {
-			columns = append(columns, column)
+	buffer = append(buffer, `<sheetFormatPr defaultRowHeight="15"/><sheetData>`...)
+	hasCells := false
+	writeRow := func(row int, values []any) error {
+		rowStart := len(buffer)
+		buffer = append(buffer, `<row r="`...)
+		buffer = strconv.AppendInt(buffer, int64(row), 10)
+		buffer = append(buffer, `">`...)
+		cellsStart := len(buffer)
+		cell := func(column int, value any, formula string) {
+			buffer = appendWorksheetCell(buffer, column, row, worksheetCellValue{Value: value, Formula: formula, Style: boolInt(row <= w.sheet.HeaderRows)})
 		}
-		sort.Ints(columns)
-		for _, column := range columns {
-			reference := spreadsheetColumnName(column) + strconv.Itoa(row)
-			output.WriteString(worksheetCellXML(reference, cells[row][column]))
+		formulas := w.formulas[row]
+		for index, value := range values {
+			formula, hasFormula := formulas[index+1]
+			if value != nil || hasFormula {
+				cell(index+1, value, formula)
+			}
 		}
-		output.WriteString(`</row>`)
+		for _, column := range slices.Sorted(maps.Keys(formulas)) {
+			if column > len(values) {
+				cell(column, nil, formulas[column])
+			}
+		}
+		if len(buffer) == cellsStart {
+			// 整列都沒有內容，不寫出空的 row。
+			buffer = buffer[:rowStart]
+			return nil
+		}
+		hasCells = true
+		buffer = append(buffer, `</row>`...)
+		_, err := output.Write(buffer)
+		buffer = buffer[:0]
+		return err
 	}
-	output.WriteString(`</sheetData>`)
-	if sheet.AutoFilter && len(cells) > 0 {
-		output.WriteString(`<autoFilter ref="` + dimension + `"/>`)
+	for index, values := range w.sheet.Rows {
+		if err := writeRow(index+1, values); err != nil {
+			return err
+		}
 	}
-	output.WriteString(`<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`)
-	return []byte(output.String()), nil
+	for _, row := range slices.Sorted(maps.Keys(w.formulas)) {
+		if row > len(w.sheet.Rows) {
+			if err := writeRow(row, nil); err != nil {
+				return err
+			}
+		}
+	}
+	buffer = append(buffer, `</sheetData>`...)
+	if w.sheet.AutoFilter && hasCells {
+		buffer = append(buffer, `<autoFilter ref="`+w.dimension+`"/>`...)
+	}
+	buffer = append(buffer, `<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`...)
+	_, err := output.Write(buffer)
+	return err
 }
 
 type worksheetCellValue struct {
@@ -388,54 +487,57 @@ type worksheetCellValue struct {
 	Style   int
 }
 
-func worksheetCellXML(reference string, cell worksheetCellValue) string {
-	style := ""
-	if cell.Style > 0 {
-		style = ` s="` + strconv.Itoa(cell.Style) + `"`
-	}
-	if cell.Formula != "" {
-		formula := `<f>` + xmlText(cell.Formula) + `</f>`
-		switch value := cell.Value.(type) {
-		case nil:
-			return `<c r="` + reference + `"` + style + `>` + formula + `</c>`
-		case bool:
-			encoded := "0"
-			if value {
-				encoded = "1"
-			}
-			return `<c r="` + reference + `" t="b"` + style + `>` + formula + `<v>` + encoded + `</v></c>`
-		case float64:
-			return `<c r="` + reference + `"` + style + `>` + formula + `<v>` + strconv.FormatFloat(value, 'g', -1, 64) + `</v></c>`
-		case float32:
-			return `<c r="` + reference + `"` + style + `>` + formula + `<v>` + strconv.FormatFloat(float64(value), 'g', -1, 32) + `</v></c>`
-		case int:
-			return `<c r="` + reference + `"` + style + `>` + formula + `<v>` + strconv.Itoa(value) + `</v></c>`
-		case int64:
-			return `<c r="` + reference + `"` + style + `>` + formula + `<v>` + strconv.FormatInt(value, 10) + `</v></c>`
-		default:
-			return `<c r="` + reference + `" t="str"` + style + `>` + formula + `<v>` + xmlText(fmt.Sprint(value)) + `</v></c>`
-		}
-	}
-	switch value := cell.Value.(type) {
-	case nil:
-		return `<c r="` + reference + `"` + style + `></c>`
+func appendWorksheetCell(output []byte, column, row int, cell worksheetCellValue) []byte {
+	kind := ""
+	switch cell.Value.(type) {
+	case nil, float64, float32, int, int64:
 	case bool:
-		encoded := "0"
-		if value {
-			encoded = "1"
-		}
-		return `<c r="` + reference + `" t="b"` + style + `><v>` + encoded + `</v></c>`
-	case float64:
-		return `<c r="` + reference + `"` + style + `><v>` + strconv.FormatFloat(value, 'g', -1, 64) + `</v></c>`
-	case float32:
-		return `<c r="` + reference + `"` + style + `><v>` + strconv.FormatFloat(float64(value), 'g', -1, 32) + `</v></c>`
-	case int:
-		return `<c r="` + reference + `"` + style + `><v>` + strconv.Itoa(value) + `</v></c>`
-	case int64:
-		return `<c r="` + reference + `"` + style + `><v>` + strconv.FormatInt(value, 10) + `</v></c>`
+		kind = ` t="b"`
 	default:
-		return `<c r="` + reference + `" t="inlineStr"` + style + `><is><t xml:space="preserve">` + xmlText(fmt.Sprint(value)) + `</t></is></c>`
+		if kind = ` t="inlineStr"`; cell.Formula != "" {
+			kind = ` t="str"`
+		}
 	}
+	output = append(output, `<c r="`...)
+	output = appendSpreadsheetColumnName(output, column)
+	output = strconv.AppendInt(output, int64(row), 10)
+	output = append(append(output, '"'), kind...)
+	if cell.Style > 0 {
+		output = append(output, ` s="`...)
+		output = strconv.AppendInt(output, int64(cell.Style), 10)
+		output = append(output, '"')
+	}
+	output = append(output, '>')
+	if cell.Formula != "" {
+		output = append(output, `<f>`...)
+		output = appendXMLText(output, cell.Formula)
+		output = append(output, `</f>`...)
+	}
+	open, end := `<v>`, `</v>`
+	if kind == ` t="inlineStr"` {
+		open, end = `<is><t xml:space="preserve">`, `</t></is>`
+	}
+	if cell.Value != nil {
+		output = append(output, open...)
+		switch value := cell.Value.(type) {
+		case bool:
+			output = strconv.AppendInt(output, int64(boolInt(value)), 10)
+		case float64:
+			output = strconv.AppendFloat(output, value, 'g', -1, 64)
+		case float32:
+			output = strconv.AppendFloat(output, float64(value), 'g', -1, 32)
+		case int:
+			output = strconv.AppendInt(output, int64(value), 10)
+		case int64:
+			output = strconv.AppendInt(output, value, 10)
+		case string:
+			output = appendXMLText(output, value)
+		default:
+			output = appendXMLText(output, fmt.Sprint(value))
+		}
+		output = append(output, end...)
+	}
+	return append(output, `</c>`...)
 }
 
 func validateWorksheetName(name string) error {
@@ -470,13 +572,15 @@ func parseSpreadsheetCellReference(reference string) (row, column int, err error
 }
 
 func spreadsheetColumnName(column int) string {
-	var result []byte
-	for column > 0 {
-		column--
-		result = append([]byte{byte('A' + column%26)}, result...)
-		column /= 26
+	return string(appendSpreadsheetColumnName(nil, column))
+}
+
+func appendSpreadsheetColumnName(output []byte, column int) []byte {
+	if column <= 0 {
+		return output
 	}
-	return string(result)
+	output = appendSpreadsheetColumnName(output, (column-1)/26)
+	return append(output, byte('A'+(column-1)%26))
 }
 
 func boolInt(value bool) int {

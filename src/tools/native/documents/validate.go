@@ -89,7 +89,7 @@ func (t *ValidateTool) Execute(ctx context.Context, invocation tools.Invocation,
 	if err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
-	encoded, err := json.MarshalIndent(report, "", "  ")
+	encoded, err := json.Marshal(report)
 	if err != nil {
 		return documentFailure(invocation.Call, fmt.Sprintf("encode validation report: %v", err)), nil
 	}
@@ -366,6 +366,10 @@ func validateXLSXPackage(ctx context.Context, archive *officeArchive, collector 
 }
 
 func scanWorksheetErrors(ctx context.Context, data []byte, part string, collector *validationCollector) {
+	// 錯誤值與 #REF! 一定含有 # 或 t="e"（跳脫寫法也含 #）；大多數工作表都沒有，不必再完整解析一次。
+	if !bytes.Contains(data, []byte("#")) && !bytes.Contains(data, []byte(`"e"`)) && !bytes.Contains(data, []byte(`'e'`)) {
+		return
+	}
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	cellReference, cellType := "", ""
 	for {

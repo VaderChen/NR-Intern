@@ -78,7 +78,7 @@ func createDOCX(ctx context.Context, request documentCreateRequest) (authoredDoc
 		"word/settings.xml":            docxSettings(),
 		"word/_rels/document.xml.rels": docxDocumentRelationships(),
 	}
-	data, err := buildOpenXMLPackage(ctx, entries)
+	data, err := buildOpenXMLPackage(ctx, entries, nil)
 	if err != nil {
 		return authoredDocument{}, err
 	}

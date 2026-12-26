@@ -130,6 +130,9 @@ func (g *windowsProcessGroup) Terminate() error {
 	return g.process.Process.Kill()
 }
 
+func (g *windowsProcessGroup) Interrupt() error { return g.Terminate() }
+func (g *windowsProcessGroup) HasMembers() bool { return false }
+
 func (g *windowsProcessGroup) Close() error {
 	if g.job == 0 {
 		return nil

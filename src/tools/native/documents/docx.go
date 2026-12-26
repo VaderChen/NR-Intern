@@ -1,7 +1,6 @@
 package documents
 
 import (
-	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -18,15 +17,16 @@ func inspectDOCX(ctx context.Context, filePath string, base documentInspection) 
 	}
 	defer archive.Close()
 	sections := docxSections(archive)
-	body, err := archive.read("word/document.xml")
+	body, err := archive.stream("word/document.xml")
 	if err != nil {
 		return documentInspection{}, err
 	}
-	paragraphs, err := extractWordParagraphs(ctx, body)
+	_, count, err := extractWordParagraphs(ctx, body, 1, 0)
+	_ = body.Close()
 	if err != nil {
 		return documentInspection{}, fmt.Errorf("inspect DOCX body: %w", err)
 	}
-	base.ParagraphCount = len(paragraphs)
+	base.ParagraphCount = count
 	base.Metadata = officeMetadata(archive)
 	base.Sections = make([]documentSection, 0, len(sections))
 	for index, section := range sections {
@@ -60,46 +60,47 @@ func readDOCX(ctx context.Context, filePath string, options readOptions) (docume
 		}
 		return documentReadResult{}, fmt.Errorf("DOCX section %q not found; available sections: %s", options.Section, strings.Join(names, ", "))
 	}
-	data, err := archive.read(selected.part)
-	if err != nil {
-		return documentReadResult{}, err
-	}
-	paragraphs, err := extractWordParagraphs(ctx, data)
-	if err != nil {
-		return documentReadResult{}, fmt.Errorf("read DOCX section %s: %w", selected.name, err)
-	}
 	start := options.StartParagraph
 	end := options.EndParagraph
 	if end == 0 {
 		end = start + 199
 	}
-	if len(paragraphs) == 0 {
+	part, err := archive.stream(selected.part)
+	if err != nil {
+		return documentReadResult{}, err
+	}
+	paragraphs, count, err := extractWordParagraphs(ctx, part, start, end)
+	_ = part.Close()
+	if err != nil {
+		return documentReadResult{}, fmt.Errorf("read DOCX section %s: %w", selected.name, err)
+	}
+	if count == 0 {
 		return documentReadResult{
 			Format:  string(formatDOCX),
 			Content: fmt.Sprintf("[Word section: %s]\n[no extractable text]\n", selected.name),
 			Details: map[string]any{"section": selected.name, "paragraph_count": 0},
 		}, nil
 	}
-	if start > len(paragraphs) {
-		return documentReadResult{}, fmt.Errorf("start_paragraph %d exceeds section paragraph count %d", start, len(paragraphs))
+	if start > count {
+		return documentReadResult{}, fmt.Errorf("start_paragraph %d exceeds section paragraph count %d", start, count)
 	}
 	if end < start {
 		return documentReadResult{}, fmt.Errorf("end_paragraph must be greater than or equal to start_paragraph")
 	}
-	if end > len(paragraphs) {
-		end = len(paragraphs)
+	if end > count {
+		end = count
 	}
 	var output strings.Builder
-	output.WriteString(fmt.Sprintf("[Word section: %s; paragraphs %d-%d/%d]\n", selected.name, start, end, len(paragraphs)))
-	for index := start - 1; index < end; index++ {
-		output.WriteString(fmt.Sprintf("P%d: %s\n", index+1, paragraphs[index]))
+	output.WriteString(fmt.Sprintf("[Word section: %s; paragraphs %d-%d/%d]\n", selected.name, start, end, count))
+	for index, paragraph := range paragraphs {
+		output.WriteString(fmt.Sprintf("P%d: %s\n", start+index, paragraph))
 	}
 	return documentReadResult{
 		Format:  string(formatDOCX),
 		Content: output.String(),
 		Details: map[string]any{
 			"section":         selected.name,
-			"paragraph_count": len(paragraphs),
+			"paragraph_count": count,
 			"start_paragraph": start,
 			"end_paragraph":   end,
 		},
@@ -142,9 +143,18 @@ func docxSections(archive *officeArchive) []docxSection {
 	return sections
 }
 
-func extractWordParagraphs(ctx context.Context, data []byte) ([]string, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(data))
-	result := []string{}
+// wordProperties 是緊接在各元素開頭之後、不含文字的格式設定。段落的 pPr 含有樣式名稱，不能跳過。
+var wordProperties = map[string]string{"r": "rPr", "tc": "tcPr", "tr": "trPr", "tbl": "tblPr"}
+
+// extractWordParagraphs 回傳第 first 到 last 段（從 1 起算）以及總段數；範圍外的段落只計數。
+func extractWordParagraphs(ctx context.Context, part *limitedPart, first, last int) (result []string, count int, err error) {
+	decoder := newPartStream(ctx, part)
+	add := func(paragraph string) {
+		count++
+		if count >= first && count <= last {
+			result = append(result, paragraph)
+		}
+	}
 	var paragraph strings.Builder
 	paragraphStyle := ""
 	inParagraph := false
@@ -153,17 +163,23 @@ func extractWordParagraphs(ctx context.Context, data []byte) ([]string, error) {
 	rowCells := []string{}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		token, err := decoder.Token()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		switch typed := token.(type) {
 		case xml.StartElement:
+			// 格式設定通常占檔案的大部分，但不含文字。
+			if properties := wordProperties[typed.Name.Local]; properties != "" {
+				if err := decoder.skipElements(properties, nil); err != nil {
+					return nil, 0, err
+				}
+			}
 			switch typed.Name.Local {
 			case "p":
 				inParagraph = true
@@ -184,7 +200,7 @@ func extractWordParagraphs(ctx context.Context, data []byte) ([]string, error) {
 				}
 				var value string
 				if err := decoder.DecodeElement(&value, &typed); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 				paragraph.WriteString(value)
 			case "tab":
@@ -207,7 +223,7 @@ func extractWordParagraphs(ctx context.Context, data []byte) ([]string, error) {
 					if inCell {
 						cellParagraphs = append(cellParagraphs, value)
 					} else {
-						result = append(result, value)
+						add(value)
 					}
 				}
 				inParagraph = false
@@ -216,12 +232,12 @@ func extractWordParagraphs(ctx context.Context, data []byte) ([]string, error) {
 				inCell = false
 			case "tr":
 				if value := strings.TrimSpace(strings.Join(rowCells, "\t")); value != "" {
-					result = append(result, value)
+					add(value)
 				}
 			}
 		}
 	}
-	return result, nil
+	return result, count, nil
 }
 
 func xmlAttribute(element xml.StartElement, localName string) string {

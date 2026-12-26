@@ -8,6 +8,7 @@ package schemaargs
 
 import (
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -40,11 +41,16 @@ func Normalize(arguments map[string]any, schema map[string]any) map[string]any {
 // normalizeValueForSchema 依 schema 遞迴校正一個值。
 //
 // 只往下走 object.properties 與 array.items 兩種構造——它們的語意明確，
-// 對不上就原樣保留。不處理 $ref、oneOf、anyOf：猜錯的代價是默默改壞一個
-// 本來正確的參數，比讓工具照常回報錯誤糟得多。
+// 對不上就原樣保留。不處理 $ref 與真正多選一的 oneOf／anyOf：猜錯的代價是默默改壞
+// 一個本來正確的參數，比讓工具照常回報錯誤糟得多。
 func normalizeValueForSchema(value any, schema map[string]any) any {
 	if len(schema) == 0 {
 		return value
+	}
+	schema, nullable := unwrapNullable(schema)
+	if value == nil && nullable {
+		// null 是這個欄位的合法值，代表「不指定」；轉成空字串會改變意思。
+		return nil
 	}
 	switch schemaKind(schema) {
 	case "object":
@@ -157,12 +163,28 @@ func parseLooseBool(text string) (bool, bool) {
 }
 
 // parseLooseNumber 接受帶引號的數字。
-func parseLooseNumber(text string) (float64, bool) {
-	value, err := strconv.ParseFloat(strings.Trim(strings.TrimSpace(text), `"'`), 64)
-	if err != nil {
-		return 0, false
+//
+// float64 放不下的長整數（例如 19 位數的 ID）保留原文：四捨五入後會變成另一筆資料的 ID，
+// 工具卻照樣執行。NaN 與 Inf 不是合法的 JSON 數字，轉了整個呼叫反而無法送出。
+func parseLooseNumber(text string) (any, bool) {
+	text = strings.Trim(strings.TrimSpace(text), `"'`)
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, false
+	}
+	if math.Abs(value) >= maxExactInteger && plainInteger(text) {
+		return json.Number(text), true
 	}
 	return value, true
+}
+
+// maxExactInteger 是 float64 能逐一表示的整數上限（2^53）。
+const maxExactInteger = 1 << 53
+
+// plainInteger 判斷是否為合法的 JSON 整數寫法：可帶負號，不含前導零、正號、小數與指數。
+func plainInteger(text string) bool {
+	digits := strings.TrimPrefix(text, "-")
+	return digits != "" && strings.Trim(digits, "0123456789") == "" && (digits[0] != '0' || digits == "0")
 }
 
 // decodeLooseJSON 以逐步放寬的方式解析模型送來的 JSON。
@@ -183,13 +205,27 @@ func decodeLooseJSON(text string, target any) bool {
 		if repaired, ok := repairJSONBrackets(candidate); ok {
 			candidates = append(candidates, repaired)
 		}
+		if trimmed, ok := trimExtraBrackets(candidate); ok {
+			candidates = append(candidates, trimmed)
+		}
 	}
 	for _, candidate := range candidates {
-		if json.Unmarshal([]byte(candidate), target) == nil {
+		if decodeExact(candidate, target) {
 			return true
 		}
 	}
 	return false
+}
+
+// decodeExact 解析一份完整的 JSON，數字保留原始寫法，與直接收到結構化參數時相同。
+func decodeExact(text string, target any) bool {
+	// 先確認整份合法，失敗的嘗試才不會在 target 留下一半的內容。
+	if !json.Valid([]byte(text)) {
+		return false
+	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	return decoder.Decode(target) == nil
 }
 
 // cleanDirtyJSON 修掉常見的手寫式錯誤：單引號字串、未加引號的鍵、多餘的尾逗號、
@@ -421,6 +457,60 @@ func repairJSONBrackets(text string) (string, bool) {
 		return "", false
 	}
 	return output.String(), true
+}
+
+// trimExtraBrackets 去掉結尾多出的右括號。前面必須已是完整的 JSON，後面也只能剩下少量
+// 右括號：還有其他內容就不是多打收尾，丟掉它等於默默少做一部分。
+func trimExtraBrackets(text string) (string, bool) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	var value json.RawMessage
+	if decoder.Decode(&value) != nil {
+		return "", false
+	}
+	extra := strings.TrimSpace(text[decoder.InputOffset():])
+	if extra == "" || strings.Trim(extra, "}] \t\r\n") != "" ||
+		strings.Count(extra, "}")+strings.Count(extra, "]") > maxRepairedBrackets {
+		return "", false
+	}
+	return string(value), true
+}
+
+// unwrapNullable 取出選填欄位真正的型別，並回報 null 是否合法。
+//
+// Python 撰寫的 MCP Server 把 Optional[int] 宣告成 anyOf: [{integer}, {null}]。
+// 除了 null 只剩一種型別時沒有歧義，可以照常校正；其餘組合原樣保留。
+func unwrapNullable(schema map[string]any) (map[string]any, bool) {
+	if declared, ok := schema["type"].([]any); ok {
+		for _, item := range declared {
+			if item == "null" {
+				return schema, true
+			}
+		}
+		return schema, false
+	}
+	if schema["type"] != nil {
+		return schema, false
+	}
+	for _, keyword := range []string{"anyOf", "oneOf"} {
+		branches, _ := schema[keyword].([]any)
+		var only map[string]any
+		nullable := false
+		for _, item := range branches {
+			branch, ok := item.(map[string]any)
+			if ok && branch["type"] == "null" {
+				nullable = true
+				continue
+			}
+			if !ok || only != nil {
+				return schema, false
+			}
+			only = branch
+		}
+		if nullable && only != nil {
+			return only, true
+		}
+	}
+	return schema, false
 }
 
 // schemaKind 取欄位宣告的型別。type 也可能是陣列（例如 ["array","null"]），

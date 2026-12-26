@@ -5,6 +5,9 @@ import (
 	"AgenticService/src/domain"
 	"AgenticService/src/tools"
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -88,5 +91,69 @@ func TestPlanToolsPromoteNextQueuedPlanAfterVerifiedCompletion(t *testing.T) {
 	values, err = repository.List(context.Background(), session.ID)
 	if err != nil || values[0].Status != domain.PlanStatusCompleted || values[1].Status != domain.PlanStatusActive {
 		t.Fatalf("promoted plans = %#v, err = %v", values, err)
+	}
+}
+
+// 更新步驟只回報位置，不重複整份計畫；完整內容由 plan_get 提供，且每份只列一次。
+func TestPlanResultsDoNotRepeatTheWholePlan(t *testing.T) {
+	repository, err := filestore.NewPlanRepository(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := domain.Session{ID: "session_compact"}
+	execute := func(tool tools.NativeTool, name string, arguments map[string]any) string {
+		t.Helper()
+		result, err := tool.Execute(context.Background(), tools.Invocation{Session: session, Call: domain.ToolCall{ID: "call", Name: name, Arguments: arguments}}, nil)
+		if err != nil || result.IsError {
+			t.Fatalf("%s：%v %s", name, err, result.Content)
+		}
+		return result.Content
+	}
+	const detail = "只在計畫中保存的詳細說明"
+	var steps []any
+	for index := range 8 {
+		steps = append(steps, map[string]any{"title": fmt.Sprintf("步驟 %d", index), "description": detail, "verification": "測試通過"})
+	}
+	created := execute(NewCreateTool(repository), "plan_create", map[string]any{"title": "計畫", "steps": steps})
+	values, err := repository.List(context.Background(), session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := values[0]
+	for _, step := range value.Steps {
+		if !strings.Contains(created, step.ID) {
+			t.Fatalf("建立結果缺少步驟 ID：%s", created)
+		}
+	}
+	for index, status := range []string{"in_progress", "verifying", "completed"} {
+		content := execute(NewUpdateStepTool(repository), "plan_step_update", map[string]any{"step_id": value.Steps[0].ID, "status": status, "evidence": "go test 通過"})
+		var update struct {
+			Plan struct {
+				ID            string
+				Status        string
+				CurrentStepID string `json:"current_step_id"`
+			}
+			Step struct{ ID, Status string }
+		}
+		if err := json.Unmarshal([]byte(content), &update); err != nil {
+			t.Fatal(err)
+		}
+		current := value.Steps[0].ID
+		if index == 2 {
+			current = value.Steps[1].ID
+		}
+		if update.Plan.ID != value.ID || update.Plan.Status != "active" || update.Plan.CurrentStepID != current || update.Step.ID != value.Steps[0].ID || update.Step.Status != status {
+			t.Errorf("更新為 %s 的結果 = %s", status, content)
+		}
+		if strings.Contains(content, detail) || len(content) > 500 {
+			t.Errorf("更新結果重複了計畫內容（%d bytes）", len(content))
+		}
+	}
+	listed := execute(NewGetTool(repository), "plan_get", nil)
+	if got := strings.Count(listed, detail); got != len(value.Steps) {
+		t.Errorf("說明出現 %d 次，預期每個步驟一次", got)
+	}
+	if !strings.Contains(listed, `"current_plan_id":"`+value.ID+`"`) || !strings.Contains(listed, `"active_plan_ids":["`+value.ID+`"]`) {
+		t.Errorf("缺少目前計畫：%s", listed)
 	}
 }

@@ -32,6 +32,21 @@ func TestFunctionTokenWeightCompatibilitySmoke(t *testing.T) {
 	}
 }
 
+// 快速路徑只在結果逐位元相同時使用；比較的是取整之前的浮點值。
+func TestFunctionTokenWeightExactSmoke(t *testing.T) {
+	text := strings.Repeat("ASCII\x00\x7f\xff繁體中文全形，日文かな한글é🙂𠀀", 777)
+	for _, counter := range []HeuristicCounter{
+		(*HeuristicCounter)(nil).normalized(),
+		{CJKTokensPerRune: 1.5, ASCIITokensPerRune: 0.375, OtherTokensPerRune: 3},
+		{CJKTokensPerRune: .1, ASCIITokensPerRune: .7, OtherTokensPerRune: .3},
+		{CJKTokensPerRune: 1, ASCIITokensPerRune: 0.3, OtherTokensPerRune: 0.5},
+	} {
+		if got, want := counter.weight(text), referenceFunctionWeight(counter, text); got != want {
+			t.Fatalf("權重 %+v 的加總不同：%v != %v", counter, got, want)
+		}
+	}
+}
+
 func BenchmarkFunctionTokenWeightReference(b *testing.B) {
 	for _, input := range []struct{ name, value string }{
 		{"ASCII", strings.Repeat("synthetic tool output ", 4096)},

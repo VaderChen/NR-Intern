@@ -48,6 +48,8 @@ type Handler struct {
 	mcpSettings                    func(context.Context) (domain.MCPSettings, error)
 	updateMCPSettings              func(context.Context, domain.UpdateMCPSettingsInput) (domain.MCPSettings, error)
 	testMCP                        func(context.Context, string) (domain.MCPTestResult, error)
+	mcpPrompts                     func(context.Context) ([]domain.MCPPrompt, error)
+	getMCPPrompt                   func(context.Context, string, domain.MCPPromptInput) (domain.MCPPromptText, error)
 	reverseProxyStatus             func(context.Context) (domain.ReverseProxyStatus, error)
 	updateReverseProxy             func(context.Context, domain.UpdateReverseProxyInput) (domain.ReverseProxyStatus, error)
 	startReverseProxy              func(context.Context, domain.StartReverseProxyInput) (domain.ReverseProxyStatus, error)
@@ -105,6 +107,8 @@ func New(service *application.Service, config Config) (*Handler, error) {
 		mcpSettings:                    config.MCPSettings,
 		updateMCPSettings:              config.UpdateMCPSettings,
 		testMCP:                        config.TestMCP,
+		mcpPrompts:                     config.MCPPrompts,
+		getMCPPrompt:                   config.GetMCPPrompt,
 		reverseProxyStatus:             config.ReverseProxyStatus,
 		updateReverseProxy:             config.UpdateReverseProxy,
 		startReverseProxy:              config.StartReverseProxy,
@@ -168,6 +172,8 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/v1/admin/reverse-proxy/start", h.postReverseProxyStart)
 	h.mux.HandleFunc("POST /api/v1/admin/reverse-proxy/stop", h.postReverseProxyStop)
 	h.mux.HandleFunc("GET /api/v1/tools", h.listTools)
+	h.mux.HandleFunc("GET /api/v1/mcp/prompts", h.listMCPPrompts)
+	h.mux.HandleFunc("POST /api/v1/mcp/{mcp_id}/prompts/get", h.postMCPPrompt)
 	h.mux.HandleFunc("GET /api/v1/providers", h.listProviders)
 	h.mux.HandleFunc("GET /api/v1/providers/{provider_id}/capabilities", h.getProviderCapabilities)
 	h.mux.HandleFunc("GET /api/v1/providers/{provider_id}/usage", h.getProviderUsage)
@@ -215,6 +221,7 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("DELETE /api/v1/sessions/{session_id}/plans/{plan_id}/loop", h.stopPlanLoop)
 	h.mux.HandleFunc("GET /api/v1/sessions/{session_id}/messages", h.listMessages)
 	h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/messages/{message_id}/retract", h.retractMessages)
+	h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/fork", h.forkSession)
 	h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/attachments", h.uploadSessionAttachments)
 	h.mux.HandleFunc("GET /api/v1/sessions/{session_id}/entries", h.listEntries)
 	h.mux.HandleFunc("GET /api/v1/sessions/{session_id}/runs", h.listSessionRuns)
@@ -231,6 +238,8 @@ func (h *Handler) routes() {
 	h.mux.HandleFunc("POST /api/v1/runs/{run_id}/decision", h.decideRun)
 	h.mux.HandleFunc("POST /api/v1/questions/{question_id}/answer", h.answerQuestion)
 	h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/context:compact", h.compactSessionContext)
+	h.mux.HandleFunc("GET /api/v1/sessions/{session_id}/runs/{run_id}/file-restore", h.previewFileRestore)
+	h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/runs/{run_id}/file-restore", h.restoreFiles)
 	h.mux.HandleFunc("POST /api/v1/runs/{run_id}/retry", h.retryRun)
 }
 
@@ -629,6 +638,39 @@ func (h *Handler) postMCPTest(writer http.ResponseWriter, request *http.Request)
 	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Minute)
 	defer cancel()
 	value, err := h.testMCP(ctx, request.PathValue("mcp_id"))
+	if err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	writeData(writer, http.StatusOK, value)
+}
+
+// listMCPPrompts 列出 MCP Server 提供的提示範本，供使用者在輸入框選用。
+func (h *Handler) listMCPPrompts(writer http.ResponseWriter, request *http.Request) {
+	if h.mcpPrompts == nil {
+		writeProblem(writer, request, fmt.Errorf("%w: MCP prompts are unavailable", errUnavailable))
+		return
+	}
+	value, err := h.mcpPrompts(request.Context())
+	if err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	writeData(writer, http.StatusOK, value)
+}
+
+// postMCPPrompt 以參數取得範本內容。只回傳文字，不建立訊息也不啟動 Run。
+func (h *Handler) postMCPPrompt(writer http.ResponseWriter, request *http.Request) {
+	if h.getMCPPrompt == nil {
+		writeProblem(writer, request, fmt.Errorf("%w: MCP prompts are unavailable", errUnavailable))
+		return
+	}
+	var input domain.MCPPromptInput
+	if err := h.decodeJSON(writer, request, &input); err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	value, err := h.getMCPPrompt(request.Context(), request.PathValue("mcp_id"), input)
 	if err != nil {
 		writeProblem(writer, request, err)
 		return
@@ -1087,12 +1129,12 @@ func (h *Handler) deleteSession(writer http.ResponseWriter, request *http.Reques
 }
 
 func (h *Handler) listMessages(writer http.ResponseWriter, request *http.Request) {
-	value, err := h.service.ListMessages(request.Context(), request.PathValue("session_id"))
-	if err != nil {
-		writeProblem(writer, request, err)
-		return
-	}
-	writeData(writer, http.StatusOK, value)
+	// 長對話可達數十 MB：逐筆讀取並送出，不在記憶體保留整份內容。
+	streamBody(writer, request, jsonContentType, func(output io.Writer) error {
+		return writeMessages(output, func(visit func(domain.Message) error) error {
+			return h.service.VisitMessages(request.Context(), request.PathValue("session_id"), visit)
+		})
+	})
 }
 
 // retractMessages 讓「重新提問」把最後一則使用者訊息與其後的內容移出對話。
@@ -1104,6 +1146,21 @@ func (h *Handler) retractMessages(writer http.ResponseWriter, request *http.Requ
 		return
 	}
 	writeData(writer, http.StatusOK, value)
+}
+
+// forkSession 從既有對話建立分支。
+func (h *Handler) forkSession(writer http.ResponseWriter, request *http.Request) {
+	var input domain.ForkSessionInput
+	if err := h.decodeJSON(writer, request, &input); err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	value, err := h.service.ForkSession(request.Context(), request.PathValue("session_id"), input)
+	if err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	writeData(writer, http.StatusCreated, value)
 }
 
 func (h *Handler) uploadSessionAttachments(writer http.ResponseWriter, request *http.Request) {
@@ -1181,6 +1238,20 @@ func (h *Handler) listEntries(writer http.ResponseWriter, request *http.Request)
 		writeProblem(writer, request, fmt.Errorf("%w: limit cannot exceed 1000", domain.ErrInvalidInput))
 		return
 	}
+	switch view := request.URL.Query().Get("view"); view {
+	case "":
+	case "conversation":
+		items, next, hasMore, err := h.service.ListConversationPage(request.Context(), request.PathValue("session_id"), after, int(limit))
+		if err != nil {
+			writeProblem(writer, request, err)
+			return
+		}
+		writeData(writer, http.StatusOK, map[string]any{"items": items, "next_after_sequence": next, "has_more": hasMore})
+		return
+	default:
+		writeProblem(writer, request, invalidQuery("unknown entries view "+view))
+		return
+	}
 	// 分頁必須在儲存層完成。原本是先 ListEntries 載入整份 transcript 再切一頁，
 	// 於是前端翻 N 頁就把整個檔案完整解碼 N 次——頁數與單頁成本都隨 session 長度
 	// 成長，開一個長對話變成平方成本。
@@ -1206,7 +1277,7 @@ func (h *Handler) listSessionRuns(writer http.ResponseWriter, request *http.Requ
 		writeProblem(writer, request, err)
 		return
 	}
-	writeData(writer, http.StatusOK, value)
+	writeDataList(writer, http.StatusOK, value)
 }
 
 func (h *Handler) listRuns(writer http.ResponseWriter, request *http.Request) {
@@ -1225,7 +1296,7 @@ func (h *Handler) listRuns(writer http.ResponseWriter, request *http.Request) {
 		writeProblem(writer, request, err)
 		return
 	}
-	writeData(writer, http.StatusOK, value)
+	writeDataList(writer, http.StatusOK, value)
 }
 
 func knownRunStatus(status domain.RunStatus) bool {
@@ -1250,11 +1321,9 @@ func (h *Handler) exportSession(writer http.ResponseWriter, request *http.Reques
 	}
 	switch strings.ToLower(strings.TrimSpace(query.Get("format"))) {
 	case "", "json":
-		writeData(writer, http.StatusOK, export)
+		streamBody(writer, request, jsonContentType, func(output io.Writer) error { return writeSessionExport(output, export) })
 	case "markdown":
-		writer.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-		writer.WriteHeader(http.StatusOK)
-		_, _ = writer.Write([]byte(export.Markdown()))
+		streamBody(writer, request, "text/markdown; charset=utf-8", export.WriteMarkdown)
 	default:
 		writeProblem(writer, request, invalidQuery("format must be json or markdown"))
 	}
@@ -1344,6 +1413,34 @@ func (h *Handler) appendRunInput(writer http.ResponseWriter, request *http.Reque
 // 剛好擋住他——這個端點把決定權交回去。
 func (h *Handler) compactSessionContext(writer http.ResponseWriter, request *http.Request) {
 	value, err := h.service.CompactSession(request.Context(), request.PathValue("session_id"))
+	if err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	writeData(writer, http.StatusOK, value)
+}
+
+// previewFileRestore 回報還原到這個 Run 之前會改動哪些檔案，不修改任何內容。
+func (h *Handler) previewFileRestore(writer http.ResponseWriter, request *http.Request) {
+	value, err := h.service.RestoreFiles(request.Context(), request.PathValue("session_id"), request.PathValue("run_id"), false, false)
+	if err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	writeData(writer, http.StatusOK, value)
+}
+
+// restoreFiles 執行還原。工具寫入之後又被改過的檔案，只有明確指定 include_changed 才會覆寫。
+func (h *Handler) restoreFiles(writer http.ResponseWriter, request *http.Request) {
+	var input struct {
+		IncludeChanged bool `json:"include_changed"`
+	}
+	if err := h.decodeJSON(writer, request, &input); err != nil {
+		writeProblem(writer, request, err)
+		return
+	}
+	// 還原到一半時不因連線中斷而停止，避免只還原了部分檔案。
+	value, err := h.service.RestoreFiles(context.WithoutCancel(request.Context()), request.PathValue("session_id"), request.PathValue("run_id"), true, input.IncludeChanged)
 	if err != nil {
 		writeProblem(writer, request, err)
 		return
@@ -1447,7 +1544,7 @@ func (h *Handler) writeRunEventStream(writer http.ResponseWriter, request *http.
 		if err != nil {
 			return
 		}
-		run, events, err := h.service.ReadRunEventBatch(request.Context(), runID, afterSequence)
+		run, events, more, err := h.service.ReadRunEventRecords(request.Context(), runID, afterSequence)
 		if err != nil {
 			unsubscribe()
 			return
@@ -1458,7 +1555,13 @@ func (h *Handler) writeRunEventStream(writer http.ResponseWriter, request *http.
 				return
 			}
 			afterSequence = event.Sequence
+		}
+		if len(events) > 0 {
 			flusher.Flush()
+		}
+		if more {
+			unsubscribe()
+			continue
 		}
 		if isTerminalRun(run.Status) {
 			unsubscribe()
@@ -1480,12 +1583,15 @@ func (h *Handler) writeRunEventStream(writer http.ResponseWriter, request *http.
 	}
 }
 
-func writeSSEEvent(writer io.Writer, event domain.Event) error {
-	data, err := json.Marshal(event)
-	if err != nil {
+// writeSSEEvent 原樣送出寫入時的 JSON；JSON 不含未跳脫的換行，一筆就是一行 data。
+func writeSSEEvent(writer io.Writer, event domain.EventRecord) error {
+	if _, err := fmt.Fprintf(writer, "id: %d\nevent: %s\ndata: ", event.Sequence, event.Type); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(writer, "id: %d\nevent: %s\ndata: %s\n\n", event.Sequence, event.Type, data)
+	if _, err := writer.Write(event.Data); err != nil {
+		return err
+	}
+	_, err := io.WriteString(writer, "\n\n")
 	return err
 }
 

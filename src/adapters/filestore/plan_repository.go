@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,18 @@ type PlanRepository struct {
 	// roots 讓隔離專案的計畫跟著它的對話走，落在同一個 RAM disk 上。
 	// 計畫內容含步驟敘述與驗證條件，與 transcript 同樣不該留在硬碟。
 	roots atomic.Pointer[ProjectRoots]
+
+	// parsed 保存最近讀取的計畫。執行中的對話每一輪都要讀取計畫，內容多半沒有改變；
+	// 檔案的識別、長度或時間不同就重新讀取。
+	parsedMu sync.Mutex
+	parsed   indexCache[parsedPlans]
+}
+
+type parsedPlans struct {
+	info   os.FileInfo
+	values []domain.Plan
+	// outdated 代表檔案仍是舊格式，下次整理時要改寫。
+	outdated bool
 }
 
 // SetProjectRoots 注入根目錄解析；傳入 nil 會回到單一根目錄的行為。
@@ -106,20 +119,24 @@ func (r *PlanRepository) Reconcile(ctx context.Context, sessionID string, locked
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	values, err := r.read(path, sessionID)
+	stored, err := r.load(path, sessionID)
 	if errors.Is(err, os.ErrNotExist) {
 		return []domain.Plan{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	values := stored.values
 	if locked {
 		values = normalizePlanQueue(values)
 	} else {
 		values = normalizeParallelPlans(values)
 	}
-	if err := r.write(path, sessionID, values); err != nil {
-		return nil, err
+	// 每一輪與每次查詢都會整理，只有順序或狀態真的改變時才寫回。
+	if stored.outdated || !samePlanQueue(stored.values, values) {
+		if err := r.write(path, sessionID, values); err != nil {
+			return nil, err
+		}
 	}
 	return values, nil
 }
@@ -248,6 +265,7 @@ func (r *PlanRepository) Delete(ctx context.Context, sessionID, planID string) e
 		return nil
 	}
 	if len(filtered) == 0 {
+		r.forget(path)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("delete plans: %w", err)
 		}
@@ -267,6 +285,8 @@ func (r *PlanRepository) DeleteSession(ctx context.Context, sessionID string) er
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// 刪除後不在記憶體保留計畫內容。
+	r.forget(path)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete plans: %w", err)
 	}
@@ -337,45 +357,111 @@ func (r *PlanRepository) ReorderWithPolicy(ctx context.Context, sessionID string
 }
 
 func (r *PlanRepository) read(path, sessionID string) ([]domain.Plan, error) {
+	stored, err := r.load(path, sessionID)
+	return stored.values, err
+}
+
+// load 回傳可以修改的計畫；檔案沒有改變時沿用上次解析的結果。
+func (r *PlanRepository) load(path, sessionID string) (parsedPlans, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		r.forget(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return parsedPlans{}, os.ErrNotExist
+		}
+		return parsedPlans{}, fmt.Errorf("read plans: %w", err)
+	}
+	r.parsedMu.Lock()
+	stored, found := r.parsed.get(path)
+	r.parsedMu.Unlock()
+	if found && sameTranscript(stored.info, info) {
+		stored.values = clonePlans(stored.values)
+		return stored, nil
+	}
+	values, outdated, err := readPlanFile(path, sessionID)
+	if err != nil {
+		r.forget(path)
+		return parsedPlans{}, err
+	}
+	stored = parsedPlans{info: info, values: values, outdated: outdated}
+	r.parsedMu.Lock()
+	r.parsed.set(path, stored)
+	r.parsedMu.Unlock()
+	stored.values = clonePlans(values)
+	return stored, nil
+}
+
+func (r *PlanRepository) forget(path string) {
+	r.parsedMu.Lock()
+	r.parsed.delete(path)
+	r.parsedMu.Unlock()
+}
+
+// clonePlans 複製呼叫端可能就地修改的部分：步驟與多輪狀態。步驟內的指標與證據只會整個換掉，可以共用。
+func clonePlans(values []domain.Plan) []domain.Plan {
+	cloned := slices.Clone(values)
+	for index := range cloned {
+		cloned[index].Steps = slices.Clone(cloned[index].Steps)
+		if loop := cloned[index].Loop; loop != nil {
+			copied := *loop
+			if copied.Checkpoint != nil {
+				checkpoint := *copied.Checkpoint
+				copied.Checkpoint = &checkpoint
+			}
+			cloned[index].Loop = &copied
+		}
+	}
+	return cloned
+}
+
+// samePlanQueue 比較整理佇列會改變的欄位：順序、位置與狀態。
+func samePlanQueue(before, after []domain.Plan) bool {
+	return slices.EqualFunc(before, after, func(a, b domain.Plan) bool {
+		return a.ID == b.ID && a.Position == b.Position && a.Status == b.Status
+	})
+}
+
+func readPlanFile(path, sessionID string) ([]domain.Plan, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
+			return nil, false, os.ErrNotExist
 		}
-		return nil, fmt.Errorf("read plans: %w", err)
+		return nil, false, fmt.Errorf("read plans: %w", err)
 	}
+	outdated := true
 	var envelope struct {
 		Plans json.RawMessage `json:"plans"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return nil, fmt.Errorf("decode plans: %w", err)
+		return nil, false, fmt.Errorf("decode plans: %w", err)
 	}
 	var values []domain.Plan
 	if envelope.Plans != nil {
 		var file planFile
 		if err := json.Unmarshal(data, &file); err != nil {
-			return nil, fmt.Errorf("decode plans: %w", err)
+			return nil, false, fmt.Errorf("decode plans: %w", err)
 		}
 		if strings.TrimSpace(file.SessionID) != "" && file.SessionID != strings.TrimSpace(sessionID) {
-			return nil, fmt.Errorf("decode plans: session mismatch")
+			return nil, false, fmt.Errorf("decode plans: session mismatch")
 		}
-		values = file.Plans
+		values, outdated = file.Plans, file.Version != planFileVersion
 	} else {
 		var legacy domain.Plan
 		if err := json.Unmarshal(data, &legacy); err != nil {
-			return nil, fmt.Errorf("decode legacy plan: %w", err)
+			return nil, false, fmt.Errorf("decode legacy plan: %w", err)
 		}
 		values = []domain.Plan{legacy}
 	}
 	for _, value := range values {
 		if value.SessionID != strings.TrimSpace(sessionID) {
-			return nil, fmt.Errorf("decode plans: session mismatch")
+			return nil, false, fmt.Errorf("decode plans: session mismatch")
 		}
 		if err := domain.ValidatePlan(value); err != nil {
-			return nil, fmt.Errorf("decode plans: %w", err)
+			return nil, false, fmt.Errorf("decode plans: %w", err)
 		}
 	}
-	return values, nil
+	return values, outdated, nil
 }
 
 func (r *PlanRepository) write(path, sessionID string, values []domain.Plan) error {
@@ -406,6 +492,8 @@ func (r *PlanRepository) write(path, sessionID string, values []domain.Plan) err
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("close plans: %w", err)
 	}
+	// 有些檔案系統的時間只精確到秒，識別碼也可能重複使用，寫入後不能只靠檔案資訊判斷是否改變。
+	r.forget(path)
 	if err := replaceFile(temporaryPath, path); err != nil {
 		return fmt.Errorf("replace plans: %w", err)
 	}

@@ -3,7 +3,7 @@
 NR-Intern 以十個原生工具處理 PDF、DOCX、XLSX 與 PPTX。讀取、建立、編輯、比較、PDF 頁面整理、字型檢查與結構驗證不依賴 Microsoft Office；格式轉換與視覺渲染則使用可探測的 LibreOffice／Poppler 後端：
 
 - `document_inspect`：先取得格式、頁數、段落、工作表、投影片與中繼資料。
-- `document_read`：依頁面、段落、工作表列或投影片分段讀取。
+- `document_read`：依頁面、段落、工作表列或投影片分段讀取。選取的 PDF 頁面沒有文字層時，若已開啟 `pdf_input`，會把這些頁面附給模型直接查看。
 - `document_compare`：比對兩份文件指定範圍的抽取文字，並回傳原始檔雜湊。
 - `document_validate`：驗證容器、XML、必要部件、內部關聯與格式特有結構。
 - `document_fonts`：探索可用 TrueType 字型，並檢查指定文字的字形覆蓋率。
@@ -120,7 +120,7 @@ PDF 的非 ASCII 文字會自動探索完整涵蓋所需字形的系統 TrueType
 `document_create` 可透過 `template_path` 保留來源文件的樣式、主題、母片、頁首頁尾與未修改部件。範本格式須與輸出副檔名一致：
 
 - DOCX／PPTX：使用 `replacements` 精確替換範本文字。
-- XLSX：使用 `cell_updates` 更新既有儲存格，也可使用 `replacements`。
+- XLSX：使用 `cell_updates` 更新既有儲存格，也可使用 `replacements`。更新會保留該格原有的格式；沒有 `value` 也沒有 `formula` 代表清除該格。
 - PDF：使用 `annotations` 疊加標註。
 - 未提供任何操作時，範本會原樣複製成輸出文件。
 

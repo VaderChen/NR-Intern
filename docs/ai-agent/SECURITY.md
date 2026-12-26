@@ -61,6 +61,26 @@ NetPass 連線前必須保存自己的 API Key 並明確接受使用政策；這
 - Session 有 queued/running/paused/waiting_approval Run 時，僅允許更新非空的模型名稱與有效的 Thinking 程度（可合併），且 Run 必須使用相同 Provider；於下一回合邊界生效。Provider、工具權限、workspace path、其他欄位及刪除操作仍受限制，混合更新不會部分套用。
 - Session 的工具沙箱根目錄由後端在建立 Session 時寫入，request 帶入的 `metadata.workspace_root` 會被覆寫。
 - 職務說明（Workspace／Project 的 `instructions`）由後端依 Session 所屬層級注入提示；`StartRun` 會先移除呼叫端自帶的 `metadata.instructions`，避免 Client 直接對提示注入內容。單一層級上限 8000 字。
+- 專案說明檔（`AGENTS.md`／`CLAUDE.md`）只從 Project 或排程的 `sandbox_roots` 根層讀取，透過 `os.Root` 開檔，指向目錄外的
+  symlink 會被拒絕。內容以 `user` 角色的註記提供，標明優先順序低於系統指示、職務說明與使用者要求，且不能改變權限；
+  權限、核准與沙箱仍由程式檢查，不依賴模型遵守。檔案內容仍可能影響模型的判斷，處理來源不明的專案時應關閉 `project_documents`。
+- 專案技能（`.agents/skills`、`.claude/skills` 中的 `SKILL.md`）適用相同的限制與開關。清單只含位置、名稱與描述，名稱含控制字元的
+  目錄不列出；全文由模型自行讀取。技能宣告的 `allowed-tools` 不採用，附帶的腳本仍須經過沙箱與核准。
+- 圖片輸入（`image_input`，預設開啟）會把使用者附加的圖片、`file_read` 讀取的圖片檔與 MCP 工具回傳的圖片送給目前選用的
+  Provider，並在之後每一步隨歷史重送；圖片不適合離開本機時應關閉，或改用本機模型。送出的複本存在
+  `sessions/<session_id>/images`，位於工具沙箱之外，刪除對話時一併移除，並包含在完整備份內。帶有 EXIF 或 XMP 的 JPEG
+  （通常是相機照片，可能含拍攝地點）會重新編碼，不送出這些資料；尺寸合適的 PNG 沿用原檔，內嵌的文字資訊仍會保留。
+  圖片中的文字與其他工具結果一樣屬於不可信任的內容。
+- PDF 直接輸入（`pdf_input`，預設關閉）會把使用者附加的 PDF 原檔，以及 `document_read` 讀到、沒有文字層的頁面送給目前選用的
+  Provider，並隨歷史重送。原檔的中繼資料、註解與隱藏內容會一併送出。複本的位置、刪除與備份方式與圖片相同。
+- 檔案還原（`file_history`，預設開啟）會把工具改動前的檔案內容複製到 `sessions/<session_id>/file-history`，敏感程度與原檔相同。
+  目錄權限 `0700`、檔案 `0600`，位於工具沙箱之外，刪除對話時一併移除，不包含在備份內；記憶體隔離專案只存在 RAM disk。
+  工具刪改敏感資料後，原本的內容仍會留在這裡，直到對話刪除或超過容量上限；不希望保留時應關閉。還原只限對話目前的工作目錄，
+  經由 `os.Root` 操作，路徑中途被換成連結也不會寫到目錄外；模型沒有可以觸發還原的工具。
+- 子任務（`subtasks`，預設關閉）只能使用唯讀工具，以主要對話的工作目錄與權限執行，不能改檔案、執行命令或詢問使用者。唯讀 MCP 工具
+  須先對該 Server 開啟 `trust_annotations`。子任務讀到的內容同樣會送給目前選用的模型，但只保留在記憶體；
+  寫入對話紀錄的只有結論、用量，以及查過的檔案路徑或搜尋文字。
+- 圖片在解碼之前先檢查宣告的尺寸（最多 5,000 萬像素、單邊 65,535），避免很小的檔案耗盡記憶體；附件讀取不跟隨指向目錄外的連結。
 
 ## 工具沙箱範圍
 
@@ -91,7 +111,8 @@ Project 的 `sandbox_roots` 可以經由 `POST /api/v1/projects` 與 `PATCH /api
 
 **這不會放寬檢查**：重比仍然用 `Within`，真正的逃逸照樣擋下；在分大小寫的檔案
 系統上逐層只會找到完全相同的名稱，結果與修改前一致。對齊只在第一次比對失敗時
-執行——每一層都要讀一次目錄，放在正常路徑上太貴。
+執行——每一層都要讀一次目錄，放在正常路徑上太貴。忽略大小寫後仍不在根目錄內的路徑
+不可能因對齊而落入沙箱，直接拒絕，不再列出目錄。
 
 多根沙箱的失敗**要回報真正的原因**。`ResolvePathInRoots` 過去把所有失敗都換成
 「不在沙箱內」，包括「檔案不存在」。實測後果：Agent 拿到錯的原因，就一再改寫路徑的
@@ -122,12 +143,21 @@ Session 不屬於任何 Project，沙箱只來自該排程；路徑經 `RunInput
   事件造成重複通知。通知資料仍屬使用者資料，應依一般執行資料的生命週期保護；關閉通知中心
   時不建立新的通知，既有資料保留。
 
+### 續接狀態範圍
+
+- 續接狀態只保存在對話紀錄，不寫入事件檔與 Run 紀錄。
+- 刪除對話時，`runs.json` 與 `runs-journal.jsonl` 裡的提問與回覆一併移除；異動檔無法清除時回報錯誤，可再次刪除以重試。
+- 對話紀錄中的 `continuation.scope` 由 `data_dir/provider-state.key`（隨機 32 bytes，權限 0600）對端點與憑證
+  計算 HMAC-SHA256 並截短，不能用來還原或比對 API key。金鑰遺失或損毀時會重新建立，只影響舊思考區塊的回送。
+- 各對話目錄的 `prompt-state.json`（權限 0600）保存附加在對話中的註記，可能包含計畫、附件清單與回憶到的記憶，敏感程度與
+  transcript 相同，刪除對話時一併移除；隔離專案不寫入，也不包含在安全備份裡。
+
 ### 診斷與安全備份
 
 - Diagnostics export 會移除 DataDir、API token 與其他憑證欄位，且不輸出對話全文；正常的管理
   diagnostics endpoint 仍可能包含管理者排障所需的本機設定，因此只應交給受信任的管理者。
-- 安全備份排除 `providers.json`、`provider-oauth-tokens.json`、`mcp-servers.json` 與
-  `netpass.json`，但不是匿名資料包：sessions、transcript、附件、記憶與排程可能含使用者
+- 安全備份排除 `providers.json`、`provider-oauth-tokens.json`、`mcp-servers.json`、`netpass.json`、
+  `provider-state.key` 與供還原檔案使用的 `sessions/*/file-history`，但不是匿名資料包：sessions、transcript、附件、記憶與排程可能含使用者
   個資，Session metadata 也可能包含本機工作目錄資訊。備份檔應存放在受限位置，不應直接上傳
   公開服務或版本庫。
 - 備份拒絕根目錄與 `service-settings.json` 的符號連結，以及 FIFO、裝置等特殊檔案；
@@ -228,7 +258,7 @@ Session 的 permission profile 不能被當成對抗 API 呼叫端的防線，�
 - 原生工具受 elevated profile 控制；MCP 工具依 Server 啟用狀態、契約與人工 Approval 控制，不宣稱受同一個本機檔案沙箱保護。
 - **唯讀工具可免逐次 Approval，但不是無條件豁免。** MCP 工具只有在管理者信任 `readOnlyHint` 時才算唯讀。豁免紀錄為 `run.approval_skipped`，`reason=read_only_or_isolated_workspace`。
 - **記憶體隔離專案的對話在執行期間就不落地。** transcript、計畫、附件與 Run 事件在寫入當下即
-  指向該 Project 的 RAM disk；`runs.json` 與 `notifications.json` 是單一檔案無法分流，改為只留在
+  指向該 Project 的 RAM disk；`runs.json`（含異動檔 `runs-journal.jsonl`）與 `notifications.json` 是單一檔案無法分流，改為只留在
   記憶體、不寫入。歸屬編碼在 Session／Run ID 裡，磁碟未掛載時該對話即視為不存在。
   磁碟不在時解析回傳 `ErrNotFound`、讀寫一律失敗，不會退回 `dataDir`。
   模型主動寫入回憶空間（`memory_remember`）的內容同樣不落地，且隔離對話一律使用專案專屬
@@ -267,8 +297,16 @@ Session 的 permission profile 不能被當成對抗 API 呼叫端的防線，�
 - MCP stdio 子程序只繼承必要 OS 環境以及管理者明確設定的變數；SSE 與 Streamable HTTP 的 Bearer Token、Basic Auth 與 headers 不會顯示於工具定義、Prompt 或管理 API 回應。管理 API 只回傳 `auth_mode`（實際送出的驗證方式），讓使用者能確認憑證有被採用而不必顯示明文。
 - MCP 允許重連，但只有 SDK 明確指出派送前已關閉或本機 dial 失敗，才視為未派送；一般錯誤文字不構成安全重送證據。其餘連線錯誤只對宣告 idempotent 的工具重試。
 - MCP 追加輸入的 opaque state 只保存在 Runtime 記憶體；模型使用綁定 Session、Server、工具、原參數及契約的單次續接 ID。目錄、核准及派送時再次核對契約，變更後不得沿用舊唯讀或授權快照。
+- MCP 資源只在模型呼叫 `resources/read` 時讀取，由該 Server 自行解讀 URI，後端不會依 URI 連線到其他位置；資源內容同樣是外部不受信任資料。
 - MCP Server 回傳的工具描述、schema 與內容屬於外部不受信任資料。Harness 可用它來定義及執行工具，但不應把描述文字視為高於使用者要求、權限政策或 Host 指示的系統命令。
+- MCP 提示範本由使用者在輸入框選用，內容只放進輸入框，不會自動送出，也不提供給模型的工具目錄。送出前請先檢視：範本同樣是外部不受信任資料。
+- 工具執行前後與 Run 結束前的檢查程式（`tool_hooks`）以後端的身分執行，因此只能寫在啟動時指定的設定檔：沒有對應的 HTTP 設定，不從資料目錄、
+  設定匯入或專案目錄讀取，`command` 必須是絕對路徑。工具參數經由標準輸入傳遞，不出現在命令列或環境變數；程式只繼承必要 OS 環境，
+  逾時、取消或結束時終止整個程序群組。執行前的檢查沒有正常完成時一律不放行；結束前的檢查只能要求繼續處理，不能阻止 Run 結束。檢查通過不等於核准，原有的權限、契約與 Approval 仍然適用；
+  它看到的是呼叫參數，無法保證辨識出 Shell 命令的所有等效寫法，不能取代權限設定。
 - Shell 子程序只繼承必要 OS 環境，避免無條件洩漏 Provider API key 或後端 token；timeout/cancel 會終止程序樹。
+- 背景命令（`background=true`）與一般命令使用相同的核准、環境與工作目錄限制，核准一次即可執行到這次 Run 結束或逾時（預設最長 30 分鐘）。
+  Run 結束、取消或後端正常關閉時會終止整個程序群組。自行脫離程序群組的程式，以及後端異常終止時仍在執行的程式，不保證能終止。
 - SSH 憑證只存在後端 profile。正式環境應設定 known_hosts 或 SHA-256 host key；`insecure_ignore_host_key` 只供明確接受風險的隔離環境。
 - SSH 初始連線最多三次；遠端命令執行中斷線不自動重跑，避免重複副作用。
 - `ssh_wait` 預期用於唯讀、冪等命令，但系統無法保證任意 command 唯讀，故標為 `ReadOnly=false`，
@@ -300,6 +338,14 @@ Provider 串流的傳輸結束不等於任務完成：Responses 必須有完整�
   保存快照，不從可被 Client 修改的事件或 transcript 反推，避免重播造成重複統計。
 - `model_prices` 是非秘密的後端設定，但只由設定檔載入，Run request 與模型輸出不能自行提供
   價格。成本目前只接受 USD，沒有對應價格時 API 只回傳 token，不假造金額。
+- 快速模式（`fast_mode`）的單價較高，只由使用者在 Provider 設定開啟；匯入的 Provider 設定不會帶入這個選項。是否以快速模式執行
+  依上游回報記錄，沒有設定 `fast_multiplier` 時不估算這部分的成本。
+- 訊息執行緒（`message_threads`）開啟後，Anthropic 會在記憶體中以加密方式暫存對話內容，最後一次使用後最多一小時刪除，不寫入永久儲存；
+  不適用於零資料保留（ZDR）與 HIPAA，有這類要求的組織不可開啟。預設關閉，匯入的 Provider 設定不會帶入這個選項。
+  依據：[Message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads)。
+- 網路搜尋（`web_search`）開啟後，模型會依對話內容自行決定搜尋的文字，並交由 Anthropic 執行，不經過工具核准；對話含有不宜外流的內容時應關閉。
+  搜尋結果是外部資料，可能含有誤導模型的指示；它不會提高工具權限，執行工具仍依原本的核准規則。每一次搜尋另外計費，
+  一個回合最多 5 次。預設關閉，匯入的 Provider 設定不會帶入這個選項；沒有設定 `web_search_per_thousand` 時不估算這部分的成本。
 - Session 用量依已保存的 Run 快照即時彙總，不落盤到 `session.json`；取消、失敗與重試都保留
   各自的 Run 紀錄。成本估算不代表 Provider 的帳單，仍應以 Provider 官方帳務為準。
 - 精簡用量快照以 Run ID 去重，與 Run 狀態在同一檔案原子替換，不隨明細淘汰而刪除；

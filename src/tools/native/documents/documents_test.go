@@ -70,7 +70,7 @@ func TestDocumentToolsInspectAndReadOpenXML(t *testing.T) {
 			filePath := filepath.Join(root, fixture.name)
 			writeOpenXMLFixture(t, filePath, fixture.entries)
 			inspect := executeDocumentTool(t, NewInspectTool(2*1024*1024, 64*1024), root, "document_inspect", map[string]any{"path": fixture.name})
-			if inspect.IsError || !strings.Contains(inspect.Content, `"format": "`+fixture.format+`"`) {
+			if inspect.IsError || !strings.Contains(inspect.Content, `"format":"`+fixture.format+`"`) {
 				t.Fatalf("inspect %s: error=%v content=%s", fixture.format, inspect.IsError, inspect.Content)
 			}
 			arguments := map[string]any{"path": fixture.name}
@@ -93,7 +93,7 @@ func TestDocumentReadPDF(t *testing.T) {
 	filePath := filepath.Join(root, "sample.pdf")
 	writeMinimalPDF(t, filePath, "Hello PDF")
 	inspect := executeDocumentTool(t, NewInspectTool(2*1024*1024, 64*1024), root, "document_inspect", map[string]any{"path": "sample.pdf"})
-	if inspect.IsError || !strings.Contains(inspect.Content, `"page_count": 1`) {
+	if inspect.IsError || !strings.Contains(inspect.Content, `"page_count":1`) {
 		t.Fatalf("inspect PDF: error=%v content=%s", inspect.IsError, inspect.Content)
 	}
 	read := executeDocumentTool(t, NewReadTool(2*1024*1024, 64*1024), root, "document_read", map[string]any{

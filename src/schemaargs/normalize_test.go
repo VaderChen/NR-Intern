@@ -3,6 +3,7 @@ package schemaargs
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"testing"
 )
 
@@ -142,6 +143,8 @@ func TestNormalizeAcceptsDirtyJSON(t *testing.T) {
 		"python literals":  `[{"sheet":"S","cell":"A1","value":None,"ok":True}]`,
 		"smart quotes":     `[{“sheet”:“S”,“cell”:“A1”,“value”:“x”}]`,
 		"missing brackets": `[{"sheet":"S","cell":"A1","value":"x"`,
+		"extra bracket":    `[{"sheet":"S","cell":"A1","value":"x"}]}`,
+		"extra and dirty":  `[{'sheet':'S','cell':'A1','value':'x'},] ] }`,
 	} {
 		result := Normalize(map[string]any{"loose": value}, documentSchema())
 		if _, ok := result["loose"].([]any); !ok {
@@ -155,7 +158,8 @@ func TestNormalizeAcceptsDirtyJSON(t *testing.T) {
 // 括號修補上限是四個：超過就不是「少打了收尾」而是根本沒有結構，
 // 硬補只會生出一堆空陣列，讓錯誤從「參數格式不對」變成「內容是空的」。
 func TestNormalizeLeavesHopelessJSONAlone(t *testing.T) {
-	for _, value := range []string{"第一張工作表", "sheets 請看上文", "[[[[[[[[", ""} {
+	for _, value := range []string{"第一張工作表", "sheets 請看上文", "[[[[[[[[", "",
+		`[{"sheet":"S"}] [{"sheet":"T"}]`, `[{"sheet":"S"}], 還有其他內容`, `[{"sheet":"S"}]}}}}}`} {
 		result := Normalize(map[string]any{"loose": value}, documentSchema())
 		if _, ok := result["loose"].(string); !ok {
 			t.Fatalf("%q should have been left as a string, got %#v", value, result["loose"])
@@ -202,5 +206,66 @@ func TestNormalizeLeavesNonsenseScalarsAlone(t *testing.T) {
 	result := Normalize(map[string]any{"overwrite": "大概吧", "dpi": "很多"}, documentSchema())
 	if result["overwrite"] != "大概吧" || result["dpi"] != "很多" {
 		t.Fatalf("nonsense was coerced: %#v", result)
+	}
+}
+
+// Python 撰寫的 MCP Server 會把選填參數宣告成 anyOf，不能因此失去型別校正。
+func TestNormalizeHandlesNullableUnions(t *testing.T) {
+	union := func(keyword string, types ...string) map[string]any {
+		branches := []any{}
+		for _, name := range types {
+			branches = append(branches, map[string]any{"type": name})
+		}
+		return map[string]any{keyword: branches}
+	}
+	schema := map[string]any{"type": "object", "properties": map[string]any{
+		"page_size": union("anyOf", "integer", "null"),
+		"exact":     union("oneOf", "null", "boolean"),
+		"tags":      map[string]any{"anyOf": []any{map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, map[string]any{"type": "null"}}},
+		"note":      union("anyOf", "string", "null"),
+		"label":     map[string]any{"type": []any{"string", "null"}},
+		"required":  map[string]any{"type": "string"},
+		"either":    union("anyOf", "integer", "string"),
+		"any_or":    union("anyOf", "integer", "string", "null"),
+	}}
+	result := Normalize(map[string]any{
+		"page_size": "20", "exact": "true", "tags": `["a",2]`, "note": nil, "label": nil, "required": nil, "either": "20", "any_or": "20",
+	}, schema)
+	want := map[string]any{
+		"page_size": float64(20), "exact": true, "tags": []any{"a", "2"},
+		// null 對選填欄位是合法值；多種型別皆可時不能猜。
+		"note": nil, "label": nil, "required": "", "either": "20", "any_or": "20",
+	}
+	if !reflect.DeepEqual(result, want) {
+		t.Fatalf("Normalize() = %#v, want %#v", result, want)
+	}
+}
+
+// 長 ID 四捨五入後是另一筆資料，工具卻照樣執行；字串化的結構也要和直接收到時一樣精確。
+func TestNormalizeKeepsNumbersExact(t *testing.T) {
+	schema := map[string]any{"type": "object", "properties": map[string]any{
+		"id":    map[string]any{"type": "integer"},
+		"ratio": map[string]any{"type": "number"},
+		"code":  map[string]any{"type": "string"},
+		"items": map[string]any{"type": "array"},
+		"named": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"code": map[string]any{"type": "string"}}}},
+	}}
+	for name, test := range map[string]struct {
+		arguments map[string]any
+		expected  string
+	}{
+		"長整數":       {map[string]any{"id": "1234567890123456789"}, `{"id":1234567890123456789}`},
+		"負的長整數":     {map[string]any{"id": `"-9007199254740993"`}, `{"id":-9007199254740993}`},
+		"一般整數":      {map[string]any{"id": "12"}, `{"id":12}`},
+		"前導零不是合法寫法": {map[string]any{"id": "007"}, `{"id":7}`},
+		"字串化的陣列":    {map[string]any{"items": `[{"id":1234567890123456789,"price":1.10}]`}, `{"items":[{"id":1234567890123456789,"price":1.10}]}`},
+		"轉回字串":      {map[string]any{"named": `[{"code":1.10}]`}, `{"named":[{"code":"1.10"}]}`},
+		"不是數字":      {map[string]any{"ratio": "NaN"}, `{"ratio":"NaN"}`},
+		"無限大":       {map[string]any{"ratio": "-inf"}, `{"ratio":"-inf"}`},
+	} {
+		encoded, err := json.Marshal(Normalize(test.arguments, schema))
+		if err != nil || string(encoded) != test.expected {
+			t.Errorf("%s：%s（%v），預期 %s", name, encoded, err, test.expected)
+		}
 	}
 }

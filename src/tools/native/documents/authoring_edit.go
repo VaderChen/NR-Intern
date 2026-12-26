@@ -12,16 +12,12 @@ import (
 )
 
 var (
-	wordParagraphXMLPattern     = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?p(?:\s[^>]*)?>.*?</(?:[A-Za-z0-9_]+:)?p\s*>`)
-	spreadsheetItemXMLPattern   = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?(?:si|is)(?:\s[^>]*)?>.*?</(?:[A-Za-z0-9_]+:)?(?:si|is)\s*>`)
-	xmlTextNodePattern          = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?t\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?t\s*>`)
-	worksheetStylePattern       = regexp.MustCompile(`\bs="([0-9]+)"`)
-	worksheetDimensionPattern   = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*/>`)
-	worksheetOpeningPattern     = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?worksheet\b[^>]*>`)
-	worksheetCellOpeningPattern = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?c\b[^>]*\br="([A-Za-z]{1,3}[1-9][0-9]{0,6})"[^>]*>`)
-	worksheetRowClosingPattern  = regexp.MustCompile(`</(?:[A-Za-z0-9_]+:)?row\s*>`)
-	worksheetRowOpeningPattern  = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?row\b[^>]*\br="([1-9][0-9]{0,6})"[^>]*>`)
-	worksheetDataClosingPattern = regexp.MustCompile(`</(?:[A-Za-z0-9_]+:)?sheetData\s*>`)
+	// 開頭標記不能以 / 結束：自我結束的元素沒有內容，誤認會把後面的元素當成它的內容。
+	wordParagraphXMLPattern   = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?p(?:\s(?:[^>]*[^>/])?)?>.*?</(?:[A-Za-z0-9_]+:)?p\s*>`)
+	spreadsheetItemXMLPattern = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?(?:si|is)(?:\s(?:[^>]*[^>/])?)?>.*?</(?:[A-Za-z0-9_]+:)?(?:si|is)\s*>`)
+	xmlTextNodePattern        = regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?t(?:\s(?:[^>]*[^>/])?)?>(.*?)</(?:[A-Za-z0-9_]+:)?t\s*>`)
+	worksheetDimensionPattern = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?dimension\b[^>]*/>`)
+	worksheetOpeningPattern   = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?worksheet\b[^>]*>`)
 )
 
 func editOpenXML(ctx context.Context, sourcePath string, format documentFormat, request documentEditRequest) (authoredDocument, error) {
@@ -96,6 +92,7 @@ func editOpenXML(ctx context.Context, sourcePath string, format documentFormat, 
 	}
 	cellChanges := 0
 	if format == formatXLSX {
+		cells := map[string]map[int]map[int]worksheetCellValue{}
 		for index, update := range request.CellUpdates {
 			if err := ctx.Err(); err != nil {
 				return authoredDocument{}, err
@@ -109,14 +106,21 @@ func editOpenXML(ctx context.Context, sourcePath string, format documentFormat, 
 				return authoredDocument{}, fmt.Errorf("cell_updates[%d].cell: %w", index, parseErr)
 			}
 			cell := worksheetCellValue{Value: update.Value, Formula: strings.TrimPrefix(strings.TrimSpace(update.Formula), "=")}
-			updated, changed, updateErr := setWorksheetCell(updates[sheet.Part], row, column, cell)
+			if cells[sheet.Part] == nil {
+				cells[sheet.Part] = map[int]map[int]worksheetCellValue{}
+			}
+			if cells[sheet.Part][row] == nil {
+				cells[sheet.Part][row] = map[int]worksheetCellValue{}
+			}
+			cells[sheet.Part][row][column] = cell
+		}
+		for part, partCells := range cells {
+			updated, changed, updateErr := updateWorksheetCells(updates[part], partCells)
 			if updateErr != nil {
-				return authoredDocument{}, fmt.Errorf("cell_updates[%d]: %w", index, updateErr)
+				return authoredDocument{}, fmt.Errorf("cell_updates: %w", updateErr)
 			}
-			updates[sheet.Part] = updated
-			if changed {
-				cellChanges++
-			}
+			updates[part] = updated
+			cellChanges += changed
 		}
 	}
 	data, err := rewriteOpenXMLPackage(ctx, sourcePath, updates)
@@ -284,60 +288,8 @@ func appendOriginalNodeRange(builders []strings.Builder, nodes []xmlTextNode, st
 	}
 }
 
-func setWorksheetCell(data []byte, row, column int, cell worksheetCellValue) ([]byte, bool, error) {
-	reference := spreadsheetColumnName(column) + strconv.Itoa(row)
-	cellPattern := regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?c\b[^>]*\br="` + regexp.QuoteMeta(reference) + `"[^>]*(?:/>|>.*?</(?:[A-Za-z0-9_]+:)?c\s*>)`)
-	location := cellPattern.FindIndex(data)
-	clearCell := cell.Value == nil && cell.Formula == ""
-	if location != nil {
-		if clearCell {
-			return append(append([]byte(nil), data[:location[0]]...), data[location[1]:]...), true, nil
-		}
-		openingEnd := bytes.IndexByte(data[location[0]:location[1]], '>')
-		style := 0
-		if openingEnd > 0 {
-			opening := string(data[location[0] : location[0]+openingEnd+1])
-			if match := worksheetStylePattern.FindStringSubmatch(opening); match != nil {
-				style, _ = strconv.Atoi(match[1])
-			}
-		}
-		cell.Style = style
-		replacement := []byte(worksheetCellXML(reference, cell))
-		return append(append([]byte(nil), data[:location[0]]...), append(replacement, data[location[1]:]...)...), true, nil
-	}
-	if clearCell {
-		return data, false, nil
-	}
-	cellXML := []byte(worksheetCellXML(reference, cell))
-	rowPattern := regexp.MustCompile(`(?s)<(?:[A-Za-z0-9_]+:)?row\b[^>]*\br="` + strconv.Itoa(row) + `"[^>]*(?:/>|>.*?</(?:[A-Za-z0-9_]+:)?row\s*>)`)
-	rowLocation := rowPattern.FindIndex(data)
-	result := append([]byte(nil), data...)
-	if rowLocation != nil {
-		rowXML := result[rowLocation[0]:rowLocation[1]]
-		if bytesHasSelfClosingEnd(rowXML) {
-			opening := strings.TrimSuffix(string(rowXML), "/>") + ">"
-			rowXML = []byte(opening + string(cellXML) + `</row>`)
-		} else {
-			insertAt := worksheetCellInsertPosition(rowXML, column)
-			if insertAt < 0 {
-				return nil, false, fmt.Errorf("worksheet row %d is malformed", row)
-			}
-			rowXML = append(append([]byte(nil), rowXML[:insertAt]...), append(cellXML, rowXML[insertAt:]...)...)
-		}
-		result = append(result[:rowLocation[0]], append(rowXML, result[rowLocation[1]:]...)...)
-	} else {
-		insertAt := worksheetRowInsertPosition(result, row)
-		if insertAt < 0 {
-			return nil, false, fmt.Errorf("worksheet does not contain sheetData")
-		}
-		rowXML := []byte(`<row r="` + strconv.Itoa(row) + `">` + string(cellXML) + `</row>`)
-		result = append(result[:insertAt], append(rowXML, result[insertAt:]...)...)
-	}
-	return expandWorksheetDimension(result, row, column), true, nil
-}
-
-func expandWorksheetDimension(data []byte, row, column int) []byte {
-	existingRow, existingColumn := worksheetDimension(data)
+func expandWorksheetDimension(data []byte, prefix string, row, column int) []byte {
+	existingRow, existingColumn := worksheetDimension(bytes.NewReader(data))
 	if row < existingRow {
 		row = existingRow
 	}
@@ -349,55 +301,13 @@ func expandWorksheetDimension(data []byte, row, column int) []byte {
 		reference = "A1"
 	}
 	if location := worksheetDimensionPattern.FindIndex(data); location != nil {
-		return append(append([]byte(nil), data[:location[0]]...), append([]byte(`<dimension ref="`+reference+`"/>`), data[location[1]:]...)...)
+		return append(append([]byte(nil), data[:location[0]]...), append([]byte(`<`+prefix+`dimension ref="`+reference+`"/>`), data[location[1]:]...)...)
 	}
 	worksheetOpen := worksheetOpeningPattern.FindIndex(data)
 	if worksheetOpen == nil {
 		return data
 	}
-	return append(data[:worksheetOpen[1]], append([]byte(`<dimension ref="`+reference+`"/>`), data[worksheetOpen[1]:]...)...)
-}
-
-func bytesHasSelfClosingEnd(value []byte) bool {
-	return bytes.HasSuffix(bytes.TrimSpace(value), []byte("/>"))
-}
-
-func worksheetCellInsertPosition(rowXML []byte, wantedColumn int) int {
-	for offset := 0; offset < len(rowXML); {
-		match := worksheetCellOpeningPattern.FindSubmatchIndex(rowXML[offset:])
-		if match == nil {
-			break
-		}
-		_, column, err := parseSpreadsheetCellReference(string(rowXML[offset+match[2] : offset+match[3]]))
-		if err == nil && column > wantedColumn {
-			return offset + match[0]
-		}
-		offset += match[1]
-	}
-	closing := worksheetRowClosingPattern.FindIndex(rowXML)
-	if closing == nil {
-		return -1
-	}
-	return closing[0]
-}
-
-func worksheetRowInsertPosition(worksheetXML []byte, wantedRow int) int {
-	for offset := 0; offset < len(worksheetXML); {
-		match := worksheetRowOpeningPattern.FindSubmatchIndex(worksheetXML[offset:])
-		if match == nil {
-			break
-		}
-		row, _ := strconv.Atoi(string(worksheetXML[offset+match[2] : offset+match[3]]))
-		if row > wantedRow {
-			return offset + match[0]
-		}
-		offset += match[1]
-	}
-	closing := worksheetDataClosingPattern.FindIndex(worksheetXML)
-	if closing == nil {
-		return -1
-	}
-	return closing[0]
+	return append(data[:worksheetOpen[1]], append([]byte(`<`+prefix+`dimension ref="`+reference+`"/>`), data[worksheetOpen[1]:]...)...)
 }
 
 func minInt(left, right int) int {

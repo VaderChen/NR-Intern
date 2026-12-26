@@ -27,6 +27,10 @@ func (h *Handler) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				if recovered == http.ErrAbortHandler {
+					// 回應已經送出一部分；中斷連線，讓 Client 知道內容不完整。
+					panic(recovered)
+				}
 				writeProblem(writer, request, fmt.Errorf("unexpected panic: %v", recovered))
 			}
 		}()

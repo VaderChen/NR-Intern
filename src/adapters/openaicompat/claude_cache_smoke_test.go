@@ -4,6 +4,7 @@ import (
 	"AgenticService/src/domain"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -40,7 +41,7 @@ func claudeCacheTools() []domain.ToolDefinition {
 
 func TestClaudeCacheBreakpointsSmoke(t *testing.T) {
 	request := domain.ModelRequest{
-		SystemPrompt: "固定系統", HostPrompt: "主機環境", ToolPrompt: "工具說明", PhasePrompt: "已完成 1 個回合",
+		SystemPrompt: "固定系統", HostPrompt: "主機環境", ToolPrompt: "工具說明", PhasePrompt: "階段規則",
 		ContextPrompt: "記憶", Tools: claudeCacheTools(), UserPrompt: "查詢",
 	}
 	_, payload := claudeCacheRequest(t, request)
@@ -56,27 +57,15 @@ func TestClaudeCacheBreakpointsSmoke(t *testing.T) {
 	}
 	for index, block := range payload.System {
 		_, marked := block["cache_control"]
-		if marked != (index == 2) {
+		if marked != (index == 3) {
 			t.Fatalf("system[%d] 的快取標記不正確：%v", index, block)
 		}
 	}
-	if !reflect.DeepEqual(payload.System[2]["cache_control"], want) {
-		t.Fatalf("穩定指示的結尾未標記：%v", payload.System[2])
+	if !reflect.DeepEqual(payload.System[3]["cache_control"], want) {
+		t.Fatalf("固定指示的結尾未標記：%v", payload.System[3])
 	}
-	for _, message := range payload.Messages {
-		for _, block := range message["content"].([]any) {
-			if _, marked := block.(map[string]any)["cache_control"]; marked {
-				t.Fatal("對話內容不應標記")
-			}
-		}
-	}
-
-	// 階段提示每一輪都不同；斷點之前的內容必須完全相同才會命中。
-	changed := request
-	changed.PhasePrompt = "已完成 2 個回合"
-	_, next := claudeCacheRequest(t, changed)
-	if !reflect.DeepEqual(payload.Tools, next.Tools) || !reflect.DeepEqual(payload.System[:3], next.System[:3]) {
-		t.Fatal("階段提示改變不應影響斷點之前的內容")
+	if got := claudeMarkedTexts(payload.Messages); !reflect.DeepEqual(got, []string{"查詢"}) {
+		t.Fatalf("對話只應標記最後一個區塊：%v", got)
 	}
 	if len(request.Tools[1].InputSchema) != 2 {
 		t.Fatal("污染呼叫端的工具定義")
@@ -88,18 +77,50 @@ func TestClaudeCacheBreakpointEdgesSmoke(t *testing.T) {
 	if len(onlySystem.Tools) != 0 || len(onlySystem.System) != 2 {
 		t.Fatalf("tools=%d system=%d", len(onlySystem.Tools), len(onlySystem.System))
 	}
-	if _, marked := onlySystem.System[0]["cache_control"]; !marked {
-		t.Fatal("只有系統提示時應標記它")
+	if _, marked := onlySystem.System[0]["cache_control"]; marked {
+		t.Fatal("只需標記最後一段固定指示")
 	}
-	if _, marked := onlySystem.System[1]["cache_control"]; marked {
-		t.Fatal("階段提示不應標記")
+	if _, marked := onlySystem.System[1]["cache_control"]; !marked {
+		t.Fatal("固定指示的結尾未標記")
 	}
-	body, bare := claudeCacheRequest(t, domain.ModelRequest{PhasePrompt: "階段", UserPrompt: "你好"})
-	if len(bare.System) != 1 {
-		t.Fatalf("system=%d", len(bare.System))
+	_, bare := claudeCacheRequest(t, domain.ModelRequest{UserPrompt: "你好"})
+	if len(bare.System) != 0 || !reflect.DeepEqual(claudeMarkedTexts(bare.Messages), []string{"你好"}) {
+		t.Fatalf("只有對話時應標記尾端：%v", bare.Messages)
 	}
-	if _, marked := bare.System[0]["cache_control"]; marked {
-		t.Fatalf("沒有穩定指示時不應標記：%s", body)
+}
+
+func claudeMarkedTexts(messages []map[string]any) []string {
+	var result []string
+	for _, message := range messages {
+		for _, value := range message["content"].([]any) {
+			block := value.(map[string]any)
+			if _, marked := block["cache_control"]; !marked {
+				continue
+			}
+			text, _ := block["text"].(string)
+			if text == "" {
+				text, _ = block["content"].(string)
+			}
+			result = append(result, text)
+		}
+	}
+	return result
+}
+
+// 對話最多兩個斷點：尾端供下一輪讀取，目前使用者要求之前供下一個 Run 讀取。
+// 附在使用者要求前面的註記不會帶到下一個 Run，因此斷點必須排在註記之前。
+func TestClaudeCacheMarksRunBoundarySmoke(t *testing.T) {
+	note := domain.Message{Role: "user", Content: "註記", Metadata: map[string]any{"phase": domain.MessagePhaseHarnessNote}}
+	call := domain.Message{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call", Name: "lookup", Arguments: map[string]any{}}}}
+	_, payload := claudeCacheRequest(t, domain.ModelRequest{
+		SystemPrompt: "固定系統", ContextPrompt: "範圍", Tools: claudeCacheTools(),
+		History: []domain.Message{
+			{Role: "user", Content: "第一題"}, {Role: "assistant", Content: "第一題的回答"},
+			note, {Role: "user", Content: "第二題"}, call, {Role: "tool", ToolCallID: "call", Content: "工具結果"}, note,
+		},
+	})
+	if got := claudeMarkedTexts(payload.Messages); !reflect.DeepEqual(got, []string{"第一題的回答", "註記"}) {
+		t.Fatalf("斷點位置不正確：%v", got)
 	}
 }
 
@@ -114,16 +135,18 @@ func TestClaudeCacheKeepsPrefixHashSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	removed := 0
-	for _, key := range []string{"system", "tools"} {
-		for _, item := range generic[key].([]any) {
-			if _, marked := item.(map[string]any)["cache_control"]; marked {
-				delete(item.(map[string]any), "cache_control")
-				removed++
-			}
+	blocks := append(append([]any{}, generic["system"].([]any)...), generic["tools"].([]any)...)
+	for _, message := range generic["messages"].([]any) {
+		blocks = append(blocks, message.(map[string]any)["content"].([]any)...)
+	}
+	for _, item := range blocks {
+		if _, marked := item.(map[string]any)["cache_control"]; marked {
+			delete(item.(map[string]any), "cache_control")
+			removed++
 		}
 	}
-	if removed != 2 {
-		t.Fatalf("預期兩個斷點，實際 %d", removed)
+	if removed != 3 {
+		t.Fatalf("預期三個斷點，實際 %d", removed)
 	}
 	plain, err := json.Marshal(generic)
 	if err != nil {
@@ -139,5 +162,42 @@ func TestClaudeCacheKeepsPrefixHashSmoke(t *testing.T) {
 	}
 	if marked != unmarked {
 		t.Fatal("快取斷點改變了前綴摘要")
+	}
+}
+
+// 逐則累加的摘要必須與整份編碼的結果相同，否則已保存的思考狀態會全部失效。
+func TestClaudeIncrementalPrefixHashMatchesReferenceSmoke(t *testing.T) {
+	m, err := New(Config{UseClaude: true, BaseURL: "https://example.invalid/v1", Model: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []domain.Message{}
+	for index := range 6 {
+		id := string(rune('a' + index))
+		request := domain.ModelRequest{SystemPrompt: "固定 <系統> & 提示", PhasePrompt: "階段", Tools: claudeCacheTools(), History: history, UserPrompt: "問題" + id}
+		encoded, hash, _, err := m.encodeClaudeRequest(request, m.messages(request, nil), "synthetic", true, encodedItems[claudeMessage]{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := bodyBytes(encoded, nil, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want, err := claudeRequestPrefixHash(body); err != nil || hash != want {
+			t.Fatalf("第 %d 次請求的摘要不同：%s != %s (%v)", index, hash, want, err)
+		}
+		thinking := json.RawMessage(`{"type":"thinking","thinking":"","signature":"signature-` + id + `"}`)
+		history = append(history,
+			domain.Message{Role: "user", Content: "問題" + id},
+			domain.Message{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: id, Name: "lookup", Arguments: map[string]any{"q": 1.5, "html": "<b>"}}},
+				Continuation: &domain.ModelContinuation{Protocol: "claude-messages", Scope: m.continuationScope, Model: "synthetic", PrefixHash: hash, Items: []json.RawMessage{thinking}}},
+			domain.Message{Role: "tool", ToolCallID: id, Content: "結果"})
+	}
+	body, err := m.claudeRequest(domain.ModelRequest{SystemPrompt: "固定 <系統> & 提示", PhasePrompt: "階段", Tools: claudeCacheTools(), History: history}, "synthetic", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(body), `"signature":"signature-`); got != 6 {
+		t.Fatalf("保留的思考區塊 %d 個，預期 6", got)
 	}
 }

@@ -114,14 +114,27 @@ func TestRunChallengesPrematureCompletion(t *testing.T) {
 		t.Fatalf("unresolved = %+v, want the still-unresolved file_read failure", result.Completion.UnresolvedFailures)
 	}
 
-	// 追問內容必須實際送進模型，而且不能偽裝成使用者訊息。
+	// 追問內容必須實際送進模型，而且只能以標示來源的 Harness 註記出現，
+	// 不能偽裝成使用者訊息，也不能寫進 transcript。
 	third := model.requests[2]
-	if !strings.Contains(third.ContextPrompt, "<completion_check>") {
-		t.Error("the challenge must reach the model through the isolated context prompt")
+	if !strings.Contains(steeringText(third), "<completion_check>") {
+		t.Error("the challenge must reach the model through a harness note")
 	}
 	for _, message := range third.History {
-		if strings.EqualFold(message.Role, "user") && strings.Contains(message.Content, "completion_check") {
-			t.Error("the harness challenge must not be injected as a user message")
+		if !strings.Contains(message.Content, "completion_check") {
+			continue
+		}
+		if message.Metadata["phase"] != domain.MessagePhaseHarnessNote || !strings.HasPrefix(message.Content, "<harness_note>") {
+			t.Error("the harness challenge must not be disguised as a user message")
+		}
+	}
+	transcript, err := sessions.ListMessages(context.Background(), testSession().ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range transcript {
+		if strings.Contains(message.Content, "harness_note") || strings.Contains(message.Content, "completion_check") {
+			t.Error("the harness challenge must not be written to the transcript")
 		}
 	}
 	if !containsString(sessions.entryTypes(), domain.SessionEntryCompletionCheck) {

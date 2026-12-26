@@ -87,11 +87,11 @@ func (t *FontTool) Execute(ctx context.Context, invocation tools.Invocation, _ p
 	if err != nil {
 		return documentFailure(invocation.Call, err.Error()), nil
 	}
-	encoded, err := json.MarshalIndent(map[string]any{
+	encoded, err := json.Marshal(map[string]any{
 		"requested_runes": len(requiredFontRunes(text)),
 		"scanned_fonts":   scanned,
 		"matches":         matches,
-	}, "", "  ")
+	})
 	if err != nil {
 		return documentFailure(invocation.Call, fmt.Sprintf("encode font inspection: %v", err)), nil
 	}

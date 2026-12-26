@@ -128,6 +128,23 @@ func (r *Runtime) TestMCP(ctx context.Context, id string) (domain.MCPTestResult,
 	return result, nil
 }
 
+// MCPPrompts 列出 MCP Server 提供的提示範本。
+func (r *Runtime) MCPPrompts(ctx context.Context) ([]domain.MCPPrompt, error) {
+	if r == nil || r.MCP == nil {
+		return nil, fmt.Errorf("%w: MCP client manager is unavailable", domain.ErrNotFound)
+	}
+	return r.MCP.Prompts(ctx), nil
+}
+
+// GetMCPPrompt 以參數取得一個提示範本的文字。
+func (r *Runtime) GetMCPPrompt(ctx context.Context, id string, input domain.MCPPromptInput) (domain.MCPPromptText, error) {
+	if r == nil || r.MCP == nil {
+		return domain.MCPPromptText{}, fmt.Errorf("%w: MCP client manager is unavailable", domain.ErrNotFound)
+	}
+	text, err := r.MCP.Prompt(ctx, id, input.Name, input.Arguments)
+	return domain.MCPPromptText{Text: text}, err
+}
+
 func mcpSettingsView(configs map[string]mcpclient.ServerConfig, statuses []mcpclient.ServerStatus) domain.MCPSettings {
 	statusByID := make(map[string]mcpclient.ServerStatus, len(statuses))
 	for _, status := range statuses {

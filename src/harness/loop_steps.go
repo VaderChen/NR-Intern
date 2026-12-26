@@ -2,12 +2,15 @@ package harness
 
 import (
 	"AgenticService/src/domain"
+	"AgenticService/src/internal/logging"
 	"AgenticService/src/internal/valueutil"
 	"AgenticService/src/memory"
 	"AgenticService/src/ports"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -50,12 +53,13 @@ func (r *Runner) finishOperation(ctx context.Context, state operationFinish, emi
 	}
 	usage := state.budget.usageSnapshot()
 	output.Usage = &domain.RunUsage{
-		ProviderID:   state.providerID,
-		Model:        state.modelID,
-		InputTokens:  usage.InputTokens,
-		OutputTokens: usage.OutputTokens,
-		TotalTokens:  usage.Total(),
-		ByModel:      state.budget.modelUsage(),
+		ProviderID:      state.providerID,
+		Model:           state.modelID,
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		TotalTokens:     usage.Total(),
+		CacheReadTokens: usage.CacheReadTokens, CacheWriteTokens: usage.CacheWriteTokens, WebSearches: usage.WebSearches,
+		ByModel: state.budget.modelUsage(),
 	}
 	status := operationStatus(ctx, runErr)
 	recordContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -74,6 +78,10 @@ func (r *Runner) finishOperation(ctx context.Context, state operationFinish, emi
 	}
 	if runErr != nil {
 		data["error"] = runErr.Error()
+		// 重新開啟對話時只讀得到這筆紀錄，錯誤碼要一起留下才能顯示處理方式。
+		if kind := domain.ClassifyProviderFailure(runErr); kind != "" {
+			data["error_code"] = kind
+		}
 	}
 	if _, recordErr := appendRecord(recordContext, r.Sessions, sessionID, domain.SessionEntryOperationFinished, data); recordErr != nil {
 		runErr = errors.Join(runErr, recordErr)
@@ -109,6 +117,7 @@ func (r *Runner) recordUserMessage(ctx context.Context, input Input, emit EventS
 		Content:   strings.TrimSpace(input.UserInput),
 		Metadata:  valueutil.CloneMap(input.Metadata),
 		CreatedAt: time.Now().UTC(),
+		Images:    r.attachedImages(ctx, input, logging.Or(r.Logger)),
 	}
 	if _, err := appendMessage(ctx, r.Sessions, input.Session.ID, userMessage); err != nil {
 		return domain.Message{}, err
@@ -123,11 +132,11 @@ func (r *Runner) recordUserMessage(ctx context.Context, input Input, emit EventS
 }
 
 // injectRunInputs 取出 Run 執行中追加的使用者訊息，依送達順序寫入 transcript，
-// 並發送與一般使用者訊息相同的生命週期事件。回傳寫入的則數。
-func (r *Runner) injectRunInputs(ctx context.Context, input Input, emit EventSink, turn int) (int, error) {
+// 並發送與一般使用者訊息相同的生命週期事件。回傳已寫入的訊息。
+func (r *Runner) injectRunInputs(ctx context.Context, input Input, emit EventSink, turn int) ([]domain.RunInputMessage, error) {
 	queued := input.Inputs.Take()
 	if len(queued) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	ids := make([]string, 0, len(queued))
 	for _, item := range queued {
@@ -144,17 +153,17 @@ func (r *Runner) injectRunInputs(ctx context.Context, input Input, emit EventSin
 			CreatedAt: time.Now().UTC(),
 		}
 		if _, err := appendMessage(ctx, r.Sessions, input.Session.ID, message); err != nil {
-			return len(ids), err
+			return nil, err
 		}
 		if err := emitMessageLifecycle(emit, "message.start", message); err != nil {
-			return len(ids), err
+			return nil, err
 		}
 		if err := emitMessageLifecycle(emit, "message.end", message); err != nil {
-			return len(ids), err
+			return nil, err
 		}
 		ids = append(ids, item.ID)
 	}
-	return len(ids), emitEvent(emit, "run.input_applied", map[string]any{"turn": turn, "input_ids": ids})
+	return queued, emitEvent(emit, "run.input_applied", map[string]any{"turn": turn, "input_ids": ids})
 }
 
 // reportCompactionStarted 記錄並通知 Context 壓縮開始。
@@ -184,8 +193,45 @@ func reportCompactionStarted(logger *slog.Logger, emit EventSink, turn int, stat
 	})
 }
 
+// trackPromptPrefix 與同一對話的上一次請求比對，並記下這一次供下次使用。
+func (r *Runner) trackPromptPrefix(request domain.ModelRequest) promptPrefixReport {
+	now := time.Now()
+	current := fingerprintRequest(request)
+	previous, found := r.prefixes.load(request.SessionID, now)
+	r.prefixes.store(request.SessionID, current, now)
+	if !found {
+		return promptPrefixReport{Status: prefixFirst}
+	}
+	return comparePromptPrefix(previous, current)
+}
+
+// untrackPromptPrefix 還原被上游拒收的請求之前的紀錄；拒收的內容不會進入快取，不能當成下一次比對的依據。
+func (r *Runner) untrackPromptPrefix(sessionID string, previous promptFingerprint, found bool) {
+	if found {
+		r.prefixes.store(sessionID, previous, time.Now())
+		return
+	}
+	r.prefixes.drop(sessionID)
+}
+
+// textToolsOnly 判斷上游是否已在先前的 Run 拒絕過這個模型與思考程度的原生工具請求。
+func (r *Runner) textToolsOnly(providerID, modelID, thinking string) bool {
+	return r.Context != nil && r.Context.Capabilities != nil &&
+		slices.Contains(r.Context.Capabilities.Capabilities(providerID, modelID).TextToolThinking, strings.TrimSpace(thinking))
+}
+
+// prefixLost 判斷這一輪是否換了模型或工具目錄；兩者排在歷史之前，換了就無法重用任何歷史。
+func (r *Runner) prefixLost(sessionID, providerID, modelID string, tools []domain.ToolDefinition) bool {
+	previous, found := r.prefixes.load(sessionID, time.Now())
+	if !found {
+		return false // 無法比對，例如服務剛重新啟動；上游可能仍保有快取。
+	}
+	current := fingerprintRequest(domain.ModelRequest{ProviderID: providerID, Model: modelID, Tools: tools})
+	return previous.model != current.model || !slices.Equal(previous.tools, current.tools)
+}
+
 // modelEventForwarder 把 Provider 的串流事件轉成 Harness 事件。
-func modelEventForwarder(emit EventSink, assistantID, turnID string, instructionStream *instructionTextStream, emitAssistantDelta func(string) error) ports.ModelEventSink {
+func modelEventForwarder(emit EventSink, assistantID, turnID string, prefix promptPrefixReport, instructionStream *instructionTextStream, emitAssistantDelta func(string) error) ports.ModelEventSink {
 	return func(event domain.ModelEvent) error {
 		switch event.Type {
 		case domain.ModelEventTextDelta:
@@ -204,7 +250,7 @@ func modelEventForwarder(emit EventSink, assistantID, turnID string, instruction
 			}
 			return emitEvent(emit, "tool_call.delta", payload)
 		case domain.ModelEventUsage:
-			return emitEvent(emit, "turn.usage", map[string]any{"turn_id": turnID, "usage": event.Usage})
+			return emitEvent(emit, "turn.usage", map[string]any{"turn_id": turnID, "usage": event.Usage, "prompt_prefix": prefix})
 		case domain.ModelEventProgress:
 			return emitEvent(emit, "agent.progress", map[string]any{"message": event.Delta})
 		default:
@@ -213,9 +259,17 @@ func modelEventForwarder(emit EventSink, assistantID, turnID string, instruction
 	}
 }
 
+// requestedModel 只在上游回報的名稱與要求不同時回傳要求的名稱。
+func requestedModel(requested, reported string) string {
+	if reported == "" || requested == reported {
+		return ""
+	}
+	return requested
+}
+
 // internalPhaseAssistant 建立只供稽核、不顯示給使用者的 assistant 訊息。
 // response 以指標傳入，讓 Usage 與抽出前一樣指向 Run 內的同一份回覆。
-func internalPhaseAssistant(assistantID, sessionID string, response *domain.ModelResponse, phase string) domain.Message {
+func internalPhaseAssistant(assistantID, sessionID, modelID string, response *domain.ModelResponse, phase string) domain.Message {
 	return domain.Message{
 		ID:                assistantID,
 		SessionID:         sessionID,
@@ -225,6 +279,7 @@ func internalPhaseAssistant(assistantID, sessionID string, response *domain.Mode
 		ProviderID:        response.ProviderID,
 		ProviderRequestID: response.ProviderRequestID,
 		Model:             response.Model,
+		RequestedModel:    requestedModel(modelID, response.Model),
 		StopReason:        response.StopReason,
 		Usage:             &response.Usage,
 		Metadata: map[string]any{
@@ -233,6 +288,51 @@ func internalPhaseAssistant(assistantID, sessionID string, response *domain.Mode
 		},
 		CreatedAt: time.Now().UTC(),
 	}
+}
+
+// temporaryProviderFailure 判斷模型請求是否因暫時性的問題中斷，稍後重送相同請求可能成功。
+func temporaryProviderFailure(err error) bool {
+	var failure interface{ TemporaryProviderFailure() bool }
+	return errors.As(err, &failure) && failure.TemporaryProviderFailure()
+}
+
+// discardInterruptedReply 作廢輸出途中斷線的回覆並結束該回合。畫面已顯示的片段標為內部訊息，不會留在回答裡，
+// 也不寫入 transcript。稍候再回傳：上游重新啟動或過載時，後續等待由轉接層的重試負責。
+func (r *Runner) discardInterruptedReply(ctx context.Context, emit EventSink, ref turnReference, assistantID string, attempt int, response domain.ModelResponse) error {
+	message := fmt.Sprintf("模型回覆在輸出途中斷線，正在重新要求這一輪的回覆（%d/%d）。先前的片段不採用，也沒有執行任何工具。", attempt, maxStreamInterruptions)
+	if err := r.discardReply(ctx, emit, ref, assistantID, "reply_interrupted", message, response); err != nil {
+		return err
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done(): // 由下一輪開頭統一處理取消與時間上限。
+	case <-timer.C:
+	}
+	return nil
+}
+
+// discardReply 作廢這一輪的回覆並結束該回合，工具都還沒有派送；畫面已顯示的片段標為內部訊息，也不寫入 transcript。
+func (r *Runner) discardReply(ctx context.Context, emit EventSink, ref turnReference, assistantID, phase, message string, response domain.ModelResponse) error {
+	if err := emitEvent(emit, "message.end", map[string]any{"message": map[string]any{
+		"id": assistantID, "session_id": ref.sessionID, "role": "assistant",
+		"metadata": map[string]any{"internal": true, "phase": phase},
+	}}); err != nil {
+		return err
+	}
+	if err := emitEvent(emit, "agent.progress", map[string]any{"message": message}); err != nil {
+		return err
+	}
+	return r.closeToollessTurn(ctx, emit, ref, phase, response)
+}
+
+// refusalNotice 是模型沒有自行說明時顯示給使用者的拒答內容。
+func refusalNotice(refusal *domain.ModelRefusal) string {
+	notice := "模型供應商的安全機制拒絕了這次要求，沒有產生回答。"
+	if refusal != nil && strings.TrimSpace(refusal.Explanation) != "" {
+		notice += "\n\n供應商說明：" + strings.TrimSpace(refusal.Explanation)
+	}
+	return notice + "\n\n原樣重送或在這段對話中繼續，通常會再次被拒。可以切換模型後按「重新提問」，或在新對話中改寫問題。"
 }
 
 // closeToollessTurn 結束一個沒有執行工具的回合：先保存 turn_finished，再發送 turn.end。
@@ -298,16 +398,23 @@ func (r *Runner) recordCompletionCheck(ctx context.Context, emit EventSink, logg
 // announceToolGroup 依原順序寫完同一群組的開始記錄與事件，讓 transcript 與
 // 事件流的順序不受併發影響。
 func (r *Runner) announceToolGroup(ctx context.Context, sink *serializedSink, ref turnReference, group []domain.ToolCall) error {
-	for _, call := range group {
-		if _, err := appendRecord(ctx, r.Sessions, ref.sessionID, domain.SessionEntryToolStarted, map[string]any{
+	entries := make([]domain.SessionEntry, len(group))
+	for i, call := range group {
+		entries[i] = recordEntry(ref.sessionID, domain.SessionEntryToolStarted, map[string]any{
 			"operation_id": ref.operationID,
 			"turn_id":      ref.id,
 			"tool_call_id": call.ID,
 			"tool_name":    call.Name,
 			"arguments":    valueutil.CloneMap(call.Arguments),
-		}); err != nil {
+		})
+	}
+	// 不需要核准的工具緊接著就會寫入派送紀錄，兩者一起保存；等待核准前另外寫入。
+	if !holdRecord(ctx, entries...) {
+		if err := appendEntries(ctx, r.Sessions, ref.sessionID, entries, len(entries)); err != nil {
 			return err
 		}
+	}
+	for _, call := range group {
 		if err := sink.emitEvent("tool.execution.start", map[string]any{
 			"tool_call_id": call.ID,
 			"tool_name":    call.Name,

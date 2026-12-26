@@ -255,8 +255,9 @@
       <form id="composer" class="composer">
         <div id="promptQueue" class="prompt-queue hidden" aria-label="待送出訊息佇列" aria-live="polite"></div>
         <div id="attachmentTray" class="attachment-tray hidden" aria-label="待送出附件"></div>
+        <div id="promptMenu" class="prompt-menu hidden" role="listbox" aria-label="MCP 提示範本"></div>
         <div class="composer-input-row">
-          <textarea id="prompt" rows="2" placeholder="輸入想做的事 或 請 Agent 幫你制定一個計畫" disabled></textarea>
+          <textarea id="prompt" rows="2" placeholder="輸入想做的事 或 請 Agent 幫你制定一個計畫" aria-autocomplete="list" aria-controls="promptMenu" disabled></textarea>
           <div class="composer-action-stack">
             <div id="screenCaptureControl" class="screen-capture-control">
               <button id="captureScreen" class="composer-capture-button" type="button" aria-label="擷取畫面" title="擷取畫面">
@@ -541,7 +542,14 @@
               <label id="providerSettingDisableStreamingField" class="check-label"><input id="providerSettingDisableStreaming" type="checkbox">停用 Streaming</label>
               <label id="providerSettingStreamUsageField" class="check-label"><input id="providerSettingStreamUsage" type="checkbox">串流包含 Usage</label>
               <label id="providerSettingOmitToolChoiceField" class="check-label"><input id="providerSettingOmitToolChoice" type="checkbox">省略 tool_choice</label>
+              <label id="providerSettingDeferToolLoadingField" class="check-label hidden" title="工具很多時，之後才需要的工具不放進提示開頭，快取較不容易失效。需要上游支援 defer_loading（Claude 4.5 以後）。"><input id="providerSettingDeferToolLoading" type="checkbox">延後載入工具</label>
+              <label id="providerSettingFastModeField" class="check-label hidden"><input id="providerSettingFastMode" type="checkbox" aria-describedby="providerSettingFastModeHint">快速模式（費用較高）</label>
+              <label id="providerSettingMessageThreadsField" class="check-label hidden"><input id="providerSettingMessageThreads" type="checkbox" aria-describedby="providerSettingMessageThreadsHint">只上傳新增的訊息</label>
+              <label id="providerSettingWebSearchField" class="check-label hidden"><input id="providerSettingWebSearch" type="checkbox" aria-describedby="providerSettingWebSearchHint">網路搜尋（另外計費）</label>
             </div>
+            <p id="providerSettingFastModeHint" class="hint hidden">快速模式由官方 API 以較高的單價加快模型輸出，通常是一般單價的兩倍以上，請先查看官方定價。模型不支援或額度不足時，會自動改用一般速度。</p>
+            <p id="providerSettingMessageThreadsHint" class="hint hidden">只上傳新增的訊息時，Anthropic 會在記憶體中暫存對話（訊息執行緒），可縮短長對話每一步的等待時間，計價不變。暫存內容在最後一次使用後最多一小時刪除；這項功能不適用於零資料保留（ZDR）與 HIPAA。</p>
+            <p id="providerSettingWebSearchHint" class="hint hidden">網路搜尋由 Anthropic 執行，回答會附上來源。每一次搜尋另外收費，搜尋結果也計入輸入 Token，請先查看官方定價。搜尋的文字由模型依對話內容決定，一個回合最多 5 次。</p>
             <details class="provider-advanced">
               <summary>進階設定</summary>
               <div class="provider-field-grid">
@@ -618,7 +626,7 @@
         <div class="provider-settings-layout">
           <section class="management-section provider-settings-sidebar">
             <div class="section-head">
-              <div><h2>MCP Server 清單</h2><p class="hint">主系統會連線到這些 MCP Server，並把其工具提供給 Agent 使用。</p></div>
+              <div><h2>MCP Server 清單</h2><p class="hint">主系統會連線到這些 MCP Server，並把其工具提供給 Agent 使用。</p><p class="hint">Server 提供的提示範本由你選用：在訊息輸入框輸入 / 即可挑選。</p></div>
               <button id="addMCPSetting" class="icon-button" type="button" title="新增 MCP Server" aria-label="新增 MCP Server">＋</button>
             </div>
             <button id="mcpImportDropzone" class="mcp-import-dropzone" type="button" aria-controls="mcpImportFile">
@@ -808,6 +816,28 @@
             <p class="hint">預設公開精簡工具集（Shell、讀檔、原始碼寫入、列目錄、搜尋、辦公文件產出與計畫控制）；需要局部編輯、SSH 或記憶工具時再開啟擴充工具集。互動 HTML 網頁使用 file_write 原樣寫入；document_create 的 HTML 用於文字報告。所有寫入仍受工具 allowlist 與權限審核限制。啟用檢索後，可選工具超過 12 個時，只有與這次需求相關的工具進入提示，內建工具與 MCP 工具都適用；已啟用但未命中檢索的工具仍可用 find_tools 找回，未啟用的工具不會因此解鎖。關閉檢索會讓整份已公開目錄進入每一次請求，大型 MCP Server 可能讓單次請求膨脹到數萬 tokens。工具呼叫預設使用 Provider 的原生 tool_calls 欄位；Provider 不支援時才改用指令模式，由模型自行輸出 JSON 指令。</p>
           </fieldset>
           <fieldset class="settings-fieldset">
+            <legend>專案說明檔</legend>
+            <label class="check-label"><input id="settingProjectDocuments" type="checkbox" checked>隨對話提供專案說明檔（AGENTS.md／CLAUDE.md）</label>
+            <p class="hint">Project 設定的目錄根層若有 AGENTS.md（沒有時採用 CLAUDE.md），內容會在對話開始時提供給模型，檔案修改後才會再附上新的一份。內容過長時只提供開頭。.agents/skills 與 .claude/skills 中的技能只列出名稱與描述，需要時才由模型讀取 SKILL.md。兩者都不會改變工具權限與核准規則。處理來源不明的專案時可以關閉。</p>
+          </fieldset>
+          <fieldset class="settings-fieldset">
+            <legend>圖片與 PDF 輸入</legend>
+            <label class="check-label"><input id="settingImageInput" type="checkbox" checked>把圖片送給模型檢視</label>
+            <p class="hint">使用者附加的圖片，以及 Agent 讀取的圖片檔與 MCP 工具回傳的圖片，會縮小到長邊 2,000 像素以內送給目前選用的模型，並隨對話歷史保留。模型不接受圖片時自動改以文字說明。圖片內容不適合送給模型供應商時可以關閉。</p>
+            <label class="check-label"><input id="settingPDFInput" type="checkbox">把 PDF 直接送給模型檢視</label>
+            <p class="hint">附加的 PDF 以及沒有文字層的頁面（例如掃描檔）會以原本的畫面送給目前選用的模型。一次請求最多 100 頁、12 MB，超過時先省略較早的檔案。每頁約需 1,500～4,500 token，之後每一步都會重新送出，因此預設關閉；沒有開啟時，Agent 仍可用文件工具讀取 PDF 的文字。模型不接受 PDF 時自動改以文字說明。</p>
+          </fieldset>
+          <fieldset class="settings-fieldset">
+            <legend>檔案還原</legend>
+            <label class="check-label"><input id="settingFileHistory" type="checkbox" checked>改動檔案前保存原本的內容</label>
+            <p class="hint">Agent 以檔案與文件工具改動檔案之前，先把原本的內容存在這個對話的資料中；回答下方的「還原檔案」可以回到某次執行之前。單一檔案超過 32 MB 時不保存，每個對話最多保留 256 MB，超過時移除最舊的內容。刪除對話時一併刪除。命令與 MCP 工具修改的檔案不在範圍內。</p>
+          </fieldset>
+          <fieldset class="settings-fieldset">
+            <legend>子任務</legend>
+            <label class="check-label"><input id="settingSubtasks" type="checkbox">允許 Agent 把查閱工作交給子任務</label>
+            <p class="hint">需要查閱大量檔案時，Agent 可以另開獨立的對話去查，只取回結論，原本的對話不必保留查閱的內容。子任務只能讀取，不能修改檔案或執行命令，最多同時進行 3 個，用量計入同一次工作的上限。開啟後每次請求會多帶一個工具說明，子任務也會另外呼叫模型；一次只能處理一個對話的本機模型，子任務結束後需要重新計算原本的對話，通常會比較慢。</p>
+          </fieldset>
+          <fieldset class="settings-fieldset">
             <legend>對外網路</legend>
             <label class="check-label"><input id="settingHTTPFetchEnabled" type="checkbox">允許 Agent 讀取外部網路（http_fetch）</label>
             <label class="check-label"><input id="settingHTTPFetchPrivateNetworks" type="checkbox" checked>允許連線到 localhost 與私有網段</label>
@@ -962,6 +992,19 @@
       <label class="check-label"><input id="newPinned" type="checkbox">建立後釘選</label>
       <p class="warning">信任權限可使用 shell／SSH，仍須後端設定允許。</p>
       <div class="dialog-actions"><button type="button" id="cancelSession" class="ghost">取消</button><button id="createSession" value="default" class="primary">建立</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="mcpPromptDialog" aria-labelledby="mcpPromptTitle">
+    <form method="dialog" id="mcpPromptForm">
+      <h2 id="mcpPromptTitle" data-i18n-ignore></h2>
+      <p id="mcpPromptDescription" class="hint" data-i18n-ignore></p>
+      <div id="mcpPromptFields" class="mcp-prompt-fields"></div>
+      <p id="mcpPromptError" class="error-text" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="cancelMCPPrompt" class="ghost">取消</button>
+        <button id="insertMCPPrompt" value="default" class="primary">插入</button>
+      </div>
     </form>
   </dialog>
 
@@ -1362,8 +1405,6 @@
   <div id="toast" class="toast hidden" role="status"></div>
   <script src="/vendor/marked/marked.umd.js" defer></script>
   <script src="/vendor/dompurify/purify.min.js" defer></script>
-  <script src="/vendor/katex/katex.min.js" defer></script>
-  <script src="/vendor/katex/auto-render.min.js" defer></script>
   <script src="/rich-text.js" defer></script>
   <script src="/i18n.js" defer></script>
   <script src="/app.js" defer></script>

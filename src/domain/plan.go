@@ -53,18 +53,29 @@ type Plan struct {
 	Loop *PlanLoop `json:"loop,omitempty"`
 }
 
+// PlanStepCheckpoint 是目前步驟最近一次成功操作的索引；完整結果保存在 Session。
+type PlanStepCheckpoint struct {
+	ToolCallID string `json:"tool_call_id"`
+	Tool       string `json:"tool"`
+	Path       string `json:"path,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+}
+
 type PlanStep struct {
-	ID                    string         `json:"id"`
-	Title                 string         `json:"title"`
-	Description           string         `json:"description,omitempty"`
-	Verification          string         `json:"verification"`
-	Status                PlanStepStatus `json:"status"`
-	Evidence              string         `json:"evidence,omitempty"`
-	StartedAt             *time.Time     `json:"started_at,omitempty"`
-	CompletedAt           *time.Time     `json:"completed_at,omitempty"`
-	VerificationStartedAt *time.Time     `json:"verification_started_at,omitempty"`
-	VerifiedEvidence      []PlanEvidence `json:"verified_evidence,omitempty"`
-	AcceptanceType        string         `json:"acceptance_type,omitempty"`
+	RequireToolEvidence   bool                `json:"require_tool_evidence,omitempty"`
+	LastVerification      *PlanStepCheckpoint `json:"last_verification,omitempty"`
+	Checkpoint            *PlanStepCheckpoint `json:"checkpoint,omitempty"`
+	ID                    string              `json:"id"`
+	Title                 string              `json:"title"`
+	Description           string              `json:"description,omitempty"`
+	Verification          string              `json:"verification"`
+	Status                PlanStepStatus      `json:"status"`
+	Evidence              string              `json:"evidence,omitempty"`
+	StartedAt             *time.Time          `json:"started_at,omitempty"`
+	CompletedAt           *time.Time          `json:"completed_at,omitempty"`
+	VerificationStartedAt *time.Time          `json:"verification_started_at,omitempty"`
+	VerifiedEvidence      []PlanEvidence      `json:"verified_evidence,omitempty"`
+	AcceptanceType        string              `json:"acceptance_type,omitempty"`
 }
 
 // PlanEvidence 由後端查閱實際工具結果建立，不接受模型直接宣告。
@@ -83,9 +94,10 @@ type CreatePlanInput struct {
 }
 
 type CreatePlanStepInput struct {
-	Title        string `json:"title"`
-	Description  string `json:"description,omitempty"`
-	Verification string `json:"verification"`
+	RequireToolEvidence bool   `json:"require_tool_evidence,omitempty"`
+	Title               string `json:"title"`
+	Description         string `json:"description,omitempty"`
+	Verification        string `json:"verification"`
 }
 
 type UpdatePlanStepInput struct {
@@ -135,11 +147,12 @@ func NewPlan(sessionID string, input CreatePlanInput, now time.Time) (Plan, erro
 			return Plan{}, fmt.Errorf("%w: step %d requires title and verification criteria", ErrInvalidInput, index+1)
 		}
 		plan.Steps = append(plan.Steps, PlanStep{
-			ID:           NewID("step"),
-			Title:        title,
-			Description:  strings.TrimSpace(inputStep.Description),
-			Verification: verification,
-			Status:       PlanStepStatusPending,
+			ID:                  NewID("step"),
+			Title:               title,
+			Description:         strings.TrimSpace(inputStep.Description),
+			RequireToolEvidence: inputStep.RequireToolEvidence,
+			Verification:        verification,
+			Status:              PlanStepStatusPending,
 		})
 	}
 	plan.CurrentStepID = plan.Steps[0].ID
@@ -199,6 +212,9 @@ func TransitionPlanStep(plan Plan, stepID string, input UpdatePlanStepInput, now
 		}
 		if input.Evidence == "" {
 			return Plan{}, fmt.Errorf("%w: completing a plan step requires verification evidence", ErrInvalidInput)
+		}
+		if step.RequireToolEvidence && len(input.VerifiedEvidence) == 0 && input.UserConfirmation == "" {
+			return Plan{}, fmt.Errorf("%w: 此步驟需要在 verifying 階段由工具實際查證，請引用 evidence_tool_call_ids", ErrInvalidInput)
 		}
 		if input.UserConfirmation != "" {
 			step.AcceptanceType = "user_confirmation"

@@ -20,7 +20,7 @@ func TestCodexInputKeepsOutputFieldForEmptyToolResult(t *testing.T) {
 			{Role: "tool", ToolCallID: "call_1", Content: ""},
 		},
 		UserPrompt: "繼續",
-	})
+	}, nil)
 	encoded, err := json.Marshal(items)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -45,7 +45,7 @@ func TestCodexInputCarriesToolOutput(t *testing.T) {
 			{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call_2", Name: "file_read"}}},
 			{Role: "tool", ToolCallID: "call_2", Content: "檔案內容"},
 		},
-	})
+	}, nil)
 	encoded, _ := json.Marshal(items)
 	if !strings.Contains(string(encoded), `"output":"檔案內容"`) {
 		t.Fatalf("工具結果應原樣帶上：%s", encoded)
@@ -54,7 +54,7 @@ func TestCodexInputCarriesToolOutput(t *testing.T) {
 
 // 其他項目型別不該憑空多出一個空的 output 欄位。
 func TestCodexInputOmitsOutputForOtherItemTypes(t *testing.T) {
-	items := codexInput(domain.ModelRequest{UserPrompt: "你好"})
+	items := codexInput(domain.ModelRequest{UserPrompt: "你好"}, nil)
 	encoded, _ := json.Marshal(items)
 	if strings.Contains(string(encoded), `"output"`) {
 		t.Fatalf("一般訊息不該帶 output：%s", encoded)

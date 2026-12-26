@@ -79,6 +79,28 @@ func toolInstructionPrompt(definitions []domain.ToolDefinition) string {
 	if len(definitions) == 0 {
 		return "本輪沒有可用工具。不可聲稱已讀取檔案、執行指令或查詢外部狀態。"
 	}
+	encoded, err := instructionCatalog(definitions)
+	if err != nil {
+		return "工具目錄無法編碼；本輪不得呼叫或假設任何工具結果。"
+	}
+	return `## Harness 工具指令協定
+
+當任務需要讀取檔案、列出目錄、搜尋、Shell、SSH、記憶或任何外部狀態時，你必須先要求後端執行工具，不可直接假設結果，也不可聲稱工具未提供。
+
+需要工具時只輸出嚴格 JSON，不得加入 Markdown code fence、前言、結語、to=tool、函式標記或其他文字：
+{"type":"tool_use","tool":"工具名稱","input":{},"reason":"簡短理由"}
+
+一個問題需要多份彼此獨立的資料時（例如同時要部門數與人員數），在同一輪直接輸出多個 tool_use object 或一個 JSON 陣列，Harness 會一起執行；不要先用一輪描述打算怎麼分次查。彼此有相依關係時才分輪，先取得前一個結果再決定下一個。
+
+後端會執行工具，並在下一輪提供 type=tool_result 的 JSON 訊息。請根據該結果決定下一個工具；工具失敗時應修正參數或改用其他可用工具。只有已取得足以回答使用者的實際結果後，才輸出一般文字作為最終答案。最終答案不得包含工具指令 JSON。
+
+若工具結果指出 input_required，請依結果中的輸入請求補齊資料，使用同一工具重試；MCP 的多輪控制欄位只能放在工具 input 的 "_mcp_input_responses" 與 "_mcp_request_state"，不可猜測或省略請求 ID。
+
+可用工具目錄：` + encoded + serverInstructionsSection(definitions)
+}
+
+// instructionCatalog 把工具定義編碼成文字工具協定的目錄。
+func instructionCatalog(definitions []domain.ToolDefinition) (string, error) {
 	catalog := make([]instructionToolCatalogEntry, 0, len(definitions))
 	for _, definition := range definitions {
 		schema := definition.InputSchema
@@ -96,23 +118,7 @@ func toolInstructionPrompt(definitions []domain.ToolDefinition) string {
 		})
 	}
 	encoded, err := json.Marshal(catalog)
-	if err != nil {
-		return "工具目錄無法編碼；本輪不得呼叫或假設任何工具結果。"
-	}
-	return `## Harness 工具指令協定
-
-當任務需要讀取檔案、列出目錄、搜尋、Shell、SSH、記憶或任何外部狀態時，你必須先要求後端執行工具，不可直接假設結果，也不可聲稱工具未提供。
-
-需要工具時只輸出嚴格 JSON，不得加入 Markdown code fence、前言、結語、to=tool、函式標記或其他文字：
-{"type":"tool_use","tool":"工具名稱","input":{},"reason":"簡短理由"}
-
-一個問題需要多份彼此獨立的資料時（例如同時要部門數與人員數），在同一輪直接輸出多個 tool_use object 或一個 JSON 陣列，Harness 會一起執行；不要先用一輪描述打算怎麼分次查。彼此有相依關係時才分輪，先取得前一個結果再決定下一個。
-
-後端會執行工具，並在下一輪提供 type=tool_result 的 JSON 訊息。請根據該結果決定下一個工具；工具失敗時應修正參數或改用其他可用工具。只有已取得足以回答使用者的實際結果後，才輸出一般文字作為最終答案。最終答案不得包含工具指令 JSON。
-
-若工具結果指出 input_required，請依結果中的輸入請求補齊資料，使用同一工具重試；MCP 的多輪控制欄位只能放在工具 input 的 "_mcp_input_responses" 與 "_mcp_request_state"，不可猜測或省略請求 ID。
-
-可用工具目錄：` + string(encoded) + serverInstructionsSection(definitions)
+	return string(encoded), err
 }
 
 // serverInstructionsSection 把同一個 MCP Server 的說明只放一次。
@@ -185,7 +191,7 @@ func instructionMessages(messages []domain.Message) []domain.Message {
 				IsError:    message.IsError,
 				Content:    message.Content,
 			})
-			result = append(result, domain.Message{Role: "user", Content: string(content)})
+			result = append(result, domain.Message{Role: "user", Content: string(content), Images: message.Images})
 		default:
 			result = append(result, message)
 		}

@@ -7,6 +7,7 @@ static NSObject<NSWindowDelegate, NSApplicationDelegate> *nr_window_lifecycle_de
 static NSStatusItem *nr_status_item = nil;
 static NSMenu *nr_status_menu = nil;
 static BOOL nr_conversation_active = NO;
+static id<NSObject> nr_conversation_activity = nil;
 static NSString *nr_window_frame_name = @"NRInternMainWindowFrame.v1";
 
 static void nr_save_main_window_frame(void) {
@@ -385,8 +386,19 @@ void nr_restore_window_frame(void *window_handle) {
   nr_move_window_to_visible_screen(window);
 }
 
+// 對話進行中向系統宣告正在工作，避免視窗隱藏或被遮住時 App Nap 延後計時器與網路事件；
+// 排隊中的下一個問題由介面送出，會因此變慢。只避免 App Nap，不阻止電腦閒置後睡眠。
 void nr_set_conversation_active(int active) {
   nr_conversation_active = active != 0;
+  if (nr_conversation_active && nr_conversation_activity == nil) {
+    nr_conversation_activity = [[NSProcessInfo.processInfo
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                          reason:@"NR-Intern 對話進行中"] retain];
+  } else if (!nr_conversation_active && nr_conversation_activity != nil) {
+    [NSProcessInfo.processInfo endActivity:nr_conversation_activity];
+    [nr_conversation_activity release];
+    nr_conversation_activity = nil;
+  }
 }
 
 void nr_restore_application_window(void) {
@@ -421,7 +433,7 @@ void nr_uninstall_window_lifecycle(void) {
   }
   nr_remove_status_item();
   [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyRegular];
-  nr_conversation_active = NO;
+  nr_set_conversation_active(0);
   nr_main_window = nil;
   nr_original_window_delegate = nil;
   nr_original_application_delegate = nil;

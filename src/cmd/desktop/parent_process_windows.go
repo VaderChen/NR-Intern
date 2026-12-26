@@ -3,8 +3,6 @@
 package main
 
 import (
-	"time"
-
 	"golang.org/x/sys/windows"
 )
 
@@ -24,20 +22,4 @@ func parentProcessAlive(pid int) bool {
 		return false
 	}
 	return exitCode == windowsStillActive
-}
-
-func watchParentProcess(done <-chan struct{}, pid int, parentLost chan<- struct{}) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			if !backendParentAlive(pid) {
-				close(parentLost)
-				return
-			}
-		}
-	}
 }

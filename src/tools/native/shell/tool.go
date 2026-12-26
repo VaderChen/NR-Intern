@@ -51,6 +51,7 @@ func (t *Tool) Definition() domain.ToolDefinition {
 				"working_dir":     map[string]any{"type": "string", "default": "."},
 				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": int(t.MaxTimeout.Seconds()), "default": 120},
 				"env":             map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"background":      map[string]any{"type": "boolean", "description": "背景執行伺服器或耗時命令，立即回傳 job_id；用 " + domain.ShellJobToolName + " 查看或停止，工作結束時一併終止"},
 			},
 			"required": []string{"command"},
 		},
@@ -72,32 +73,18 @@ func (t *Tool) Execute(ctx context.Context, invocation tools.Invocation, sink po
 	if err != nil || !info.IsDir() {
 		return shellFailure(invocation.Call, "working_dir is not a directory", nil), nil
 	}
+	if toolutil.Bool(arguments, "background", false) {
+		return t.startJob(ctx, invocation, workingDirectory)
+	}
 	timeoutSeconds := toolutil.Int(arguments, "timeout_seconds", 120, 1, int(t.MaxTimeout.Seconds()))
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
-	mode := strings.ToLower(toolutil.String(arguments, "mode"))
-	if mode == "" {
-		mode = "shell"
-	}
 	adapter := currentPlatformAdapter()
-	var command *exec.Cmd
-	switch mode {
-	case "shell":
-		command, err = adapter.ShellCommand(toolutil.String(arguments, "shell"), commandText)
-	case "direct":
-		command = exec.Command(commandText, toolutil.StringSlice(arguments, "args")...)
-	default:
-		err = fmt.Errorf("unsupported execution mode %q", mode)
-	}
+	command, mode, err := prepareCommand(adapter, arguments, workingDirectory)
 	if err != nil {
 		return shellFailure(invocation.Call, err.Error(), nil), nil
 	}
-	command.Dir = workingDirectory
-	// 子程序可能脫離 process group 卻仍持有輸出管線；不能無限等 EOF。
-	command.WaitDelay = 2 * time.Second
-	command.Env = mergeEnvironment(safeEnvironment(os.Environ()), arguments["env"])
-	adapter.Prepare(command)
 	stdout := toolutil.NewLimitedBuffer(t.MaxOutputBytes)
 	stderr := toolutil.NewLimitedBuffer(t.MaxOutputBytes)
 	command.Stdout = stdout
@@ -134,29 +121,13 @@ func (t *Tool) Execute(ctx context.Context, invocation tools.Invocation, sink po
 	if sink != nil {
 		_ = sink(domain.ToolExecution{ToolCallID: invocation.Call.ID, ToolName: invocation.Call.Name, Details: map[string]any{"phase": "process_started", "mode": mode, "process_group": group.Name()}})
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	var runErr error
-	var terminationErr error
-	waitCompleted := true
-	select {
-	case runErr = <-done:
-	case <-runCtx.Done():
-		terminationErr = group.Terminate()
-		// 群組終止失敗時仍嘗試終止直接子程序，並限制清理等待時間。
-		if terminationErr != nil {
-			_ = command.Process.Kill()
-		}
-		timer := time.NewTimer(3 * time.Second)
-		select {
-		case runErr = <-done:
-		case <-timer.C:
-			waitCompleted = false
-		}
-		timer.Stop()
-		runErr = runCtx.Err()
-	}
+	runErr, terminationErr, waitCompleted := waitForCommand(runCtx, command, group)
 	duration := time.Since(startedAt)
+	// 命令本身已結束，只是留下的子程序仍持有輸出管線；命令的結果是確定的。
+	leftover := waitCompleted && runCtx.Err() == nil && (errors.Is(runErr, exec.ErrWaitDelay) || group.HasMembers())
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		runErr = nil
+	}
 	exitCode := -1
 	if waitCompleted && command.ProcessState != nil {
 		exitCode = command.ProcessState.ExitCode()
@@ -166,8 +137,8 @@ func (t *Tool) Execute(ctx context.Context, invocation tools.Invocation, sink po
 		"working_dir":     toolutil.DisplayPathInRoots(sandboxRoots, workingDirectory),
 		"exit_code":       exitCode,
 		"duration_ms":     duration.Milliseconds(),
-		"stdout":          stdout.String(),
-		"stderr":          stderr.String(),
+		"stdout_bytes":    stdout.Total(),
+		"stderr_bytes":    stderr.Total(),
 		"stdout_cut":      stdout.Truncated(),
 		"stderr_cut":      stderr.Truncated(),
 		"timed_out":       errors.Is(runCtx.Err(), context.DeadlineExceeded),
@@ -178,6 +149,10 @@ func (t *Tool) Execute(ctx context.Context, invocation tools.Invocation, sink po
 		details["termination_error"] = terminationErr.Error()
 	}
 	content := formatProcessOutput(stdout.String(), stderr.String(), exitCode)
+	if leftover {
+		details["background_terminated"] = true
+		content += "\n[命令留下的背景程式已一併終止，目前沒有在執行。需要持續執行時，請以 background=true 重新啟動，命令結尾不要加 &。]"
+	}
 	var exitErr *exec.ExitError
 	confirmed := waitCompleted && runCtx.Err() == nil && terminationErr == nil && (runErr == nil || errors.As(runErr, &exitErr))
 	details["execution_state"] = domain.ToolOperationState(true, confirmed, runErr != nil)
@@ -192,6 +167,55 @@ func (t *Tool) Execute(ctx context.Context, invocation tools.Invocation, sink po
 		return shellFailure(invocation.Call, content, details), nil
 	}
 	return domain.ToolExecution{ToolCallID: invocation.Call.ID, ToolName: invocation.Call.Name, Content: content, Details: details}, nil
+}
+
+// waitForCommand 等待命令結束；ctx 結束時終止整個程序群組。completed 為 false 表示終止後仍未確認結束。
+func waitForCommand(ctx context.Context, command *exec.Cmd, group processGroup) (runErr, terminationErr error, completed bool) {
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	select {
+	case runErr = <-done:
+		return runErr, nil, true
+	case <-ctx.Done():
+	}
+	terminationErr = group.Terminate()
+	// 群組終止失敗時仍嘗試終止直接子程序，並限制清理等待時間。
+	if terminationErr != nil {
+		_ = command.Process.Kill()
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		completed = true
+	case <-timer.C:
+	}
+	return ctx.Err(), terminationErr, completed
+}
+
+func prepareCommand(adapter platformAdapter, arguments map[string]any, workingDirectory string) (command *exec.Cmd, mode string, err error) {
+	commandText := toolutil.String(arguments, "command")
+	mode = strings.ToLower(toolutil.String(arguments, "mode"))
+	if mode == "" {
+		mode = "shell"
+	}
+	switch mode {
+	case "shell":
+		command, err = adapter.ShellCommand(toolutil.String(arguments, "shell"), commandText)
+	case "direct":
+		command = exec.Command(commandText, toolutil.StringSlice(arguments, "args")...)
+	default:
+		err = fmt.Errorf("unsupported execution mode %q", mode)
+	}
+	if err != nil {
+		return nil, mode, err
+	}
+	command.Dir = workingDirectory
+	// 子程序可能脫離 process group 卻仍持有輸出管線；不能無限等 EOF。
+	command.WaitDelay = 2 * time.Second
+	command.Env = mergeEnvironment(safeEnvironment(os.Environ()), arguments["env"])
+	adapter.Prepare(command)
+	return command, mode, nil
 }
 
 // safeEnvironment 只繼承執行程式必要的作業系統環境，避免把 LLM API key、

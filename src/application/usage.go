@@ -92,11 +92,38 @@ func pricedRunUsage(raw *domain.RunUsage, providerID, model string, prices map[s
 	if !ok || (strings.TrimSpace(price.Currency) != "" && !strings.EqualFold(strings.TrimSpace(price.Currency), "USD")) {
 		return &usage
 	}
-	cost := float64(usage.InputTokens)*price.InputPerMillion/1_000_000 +
-		float64(usage.OutputTokens)*price.OutputPerMillion/1_000_000
+	cost := (inputCost(usage, price) + float64(usage.OutputTokens)*price.OutputPerMillion) / 1_000_000
+	if usage.Fast {
+		if price.FastMultiplier <= 0 {
+			return &usage
+		}
+		cost *= price.FastMultiplier
+	}
+	if usage.WebSearches > 0 {
+		if price.WebSearchPerThousand == nil {
+			return &usage
+		}
+		cost += float64(usage.WebSearches) * *price.WebSearchPerThousand / 1000
+	}
 	usage.EstimatedCostUSD = &cost
 	usage.Currency = "USD"
 	return &usage
+}
+
+// inputCost 將快取讀取與寫入改用各自的單價；兩者都已包含在 InputTokens 內。
+func inputCost(usage domain.RunUsage, price domain.ModelPrice) float64 {
+	cost := float64(usage.InputTokens) * price.InputPerMillion
+	// 回報的快取用量超過輸入總量時不可信，維持一般單價，避免算出負值。
+	if usage.CacheReadTokens < 0 || usage.CacheWriteTokens < 0 || usage.CacheReadTokens+usage.CacheWriteTokens > usage.InputTokens {
+		return cost
+	}
+	if price.CacheReadPerMillion != nil {
+		cost += float64(usage.CacheReadTokens) * (*price.CacheReadPerMillion - price.InputPerMillion)
+	}
+	if price.CacheWritePerMillion != nil {
+		cost += float64(usage.CacheWriteTokens) * (*price.CacheWritePerMillion - price.InputPerMillion)
+	}
+	return cost
 }
 
 func saveRunUsage(run *domain.Run, result *domain.RunResult, prices map[string]map[string]domain.ModelPrice) {
@@ -148,22 +175,32 @@ func summarizeUsageSnapshots(values []domain.RunUsage) *domain.SessionUsage {
 		result.InputTokens += usage.InputTokens
 		result.OutputTokens += usage.OutputTokens
 		result.TotalTokens += usage.TotalTokens
+		result.CacheReadTokens += usage.CacheReadTokens
+		result.CacheWriteTokens += usage.CacheWriteTokens
+		result.WebSearches += usage.WebSearches
 		if usage.TotalTokens <= 0 {
 			continue
 		}
 		hasUsage = true
 		key := usage.ProviderID + "\x00" + usage.Model
+		if usage.Fast {
+			key += "\x00fast"
+		}
 		group := groups[key]
 		if group == nil {
 			group = &sessionUsageGroup{usage: domain.RunUsage{
 				ProviderID: usage.ProviderID,
 				Model:      usage.Model,
+				Fast:       usage.Fast,
 			}, costKnown: true}
 			groups[key] = group
 		}
 		group.usage.InputTokens += usage.InputTokens
 		group.usage.OutputTokens += usage.OutputTokens
 		group.usage.TotalTokens += usage.TotalTokens
+		group.usage.CacheReadTokens += usage.CacheReadTokens
+		group.usage.CacheWriteTokens += usage.CacheWriteTokens
+		group.usage.WebSearches += usage.WebSearches
 		if usage.EstimatedCostUSD == nil {
 			group.costKnown = false
 			allCostKnown = false

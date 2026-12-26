@@ -40,7 +40,7 @@ func (t *GetTool) Definition() domain.ToolDefinition {
 		Name: "plan_get", Label: "讀取工作計畫", Version: "1.0.0", Category: "planning",
 		Description: "讀取目前 Session 的全部結構化計畫與步驟狀態；是否只能執行 current_plan 取決於 Session 的鎖定計畫設定。",
 		Platforms:   []string{"darwin", "linux", "windows"}, Capabilities: []string{"planning", "progress-tracking"}, ReadOnly: true,
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"plan_id": map[string]any{"type": "string", "description": "選取一份既有計畫，讀取步驟與上次成功操作。省略則列出計畫。"}}},
 	}
 }
 
@@ -52,9 +52,28 @@ func (t *GetTool) Execute(ctx context.Context, invocation tools.Invocation, _ po
 	if err != nil {
 		return failure(invocation.Call, err.Error()), nil
 	}
-	result := map[string]any{"plans": values, "current_plan": activePlan(values)}
+	if id := stringArgument(invocation.Call.Arguments, "plan_id"); id != "" {
+		value, err := findPlan(values, id)
+		if err != nil {
+			return failure(invocation.Call, err.Error()), nil
+		}
+		result, err := jsonExecution(invocation.Call, map[string]any{"plan": value})
+		if err == nil && value.Status == domain.PlanStatusActive {
+			result.Details["selected_plan_id"] = value.ID
+		}
+		return result, err
+	}
+	// 完整內容只列一次，其餘以 ID 指出。
+	result := map[string]any{"plans": values}
+	if current := activePlan(values); current != nil {
+		result["current_plan_id"] = current.ID
+	}
 	if !invocation.Session.LockPlans {
-		result["active_plans"] = activePlans(values)
+		active := []string{}
+		for _, value := range activePlans(values) {
+			active = append(active, value.ID)
+		}
+		result["active_plan_ids"] = active
 	}
 	return jsonExecution(invocation.Call, result)
 }
@@ -81,7 +100,8 @@ func (t *CreateTool) Definition() domain.ToolDefinition {
 						"type": "object",
 						"properties": map[string]any{
 							"title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
-							"verification": map[string]any{"type": "string", "description": "完成後要用什麼客觀結果確認成功"},
+							"verification":          map[string]any{"type": "string", "description": "完成後要用什麼客觀結果確認成功"},
+							"require_tool_evidence": map[string]any{"type": "boolean", "description": "要求 Agent 引用真實驗證工具結果才能完成此步驟"},
 						},
 						"required": []string{"title", "verification"},
 					},
@@ -141,7 +161,13 @@ func (t *CreateTool) Execute(ctx context.Context, invocation tools.Invocation, _
 	if value.Status == domain.PlanStatusActive {
 		nextAction = "start the first pending step"
 	}
-	return jsonExecution(invocation.Call, map[string]any{"plan": value, "next_action": nextAction})
+	summary := planSummary(value)
+	created := make([]map[string]any, 0, len(value.Steps))
+	for _, step := range value.Steps {
+		created = append(created, stepSummary(step))
+	}
+	summary["steps"] = created
+	return jsonExecution(invocation.Call, map[string]any{"plan": summary, "next_action": nextAction})
 }
 
 func (t *UpdateStepTool) Definition() domain.ToolDefinition {
@@ -208,7 +234,27 @@ func (t *UpdateStepTool) Execute(ctx context.Context, invocation tools.Invocatio
 	if err != nil {
 		return failure(invocation.Call, err.Error()), nil
 	}
-	return jsonExecution(invocation.Call, map[string]any{"plan": value})
+	result := map[string]any{"plan": planSummary(value)}
+	for _, step := range value.Steps {
+		if step.ID == stringArgument(invocation.Call.Arguments, "step_id") {
+			result["step"] = stepSummary(step)
+		}
+	}
+	return jsonExecution(invocation.Call, result)
+}
+
+// planSummary 只回報變更後的位置。步驟清單與目前步驟的完整內容由 Harness 每輪提供，完整計畫由 plan_get 提供；
+// 每次更新都重複整份計畫，會讓長任務的歷史很快被相同內容佔滿。
+func planSummary(value domain.Plan) map[string]any {
+	return map[string]any{"id": value.ID, "title": value.Title, "status": value.Status, "current_step_id": value.CurrentStepID}
+}
+
+func stepSummary(step domain.PlanStep) map[string]any {
+	summary := map[string]any{"id": step.ID, "title": step.Title, "status": step.Status}
+	if step.AcceptanceType != "" {
+		summary["acceptance_type"] = step.AcceptanceType
+	}
+	return summary
 }
 
 func hasEvidenceToolCallIDs(arguments map[string]any) bool {
@@ -260,7 +306,7 @@ func findPlan(values []domain.Plan, planID string) (domain.Plan, error) {
 }
 
 func jsonExecution(call domain.ToolCall, value any) (domain.ToolExecution, error) {
-	data, err := json.MarshalIndent(value, "", "  ")
+	data, err := json.Marshal(value)
 	if err != nil {
 		return domain.ToolExecution{}, fmt.Errorf("encode plan result: %w", err)
 	}

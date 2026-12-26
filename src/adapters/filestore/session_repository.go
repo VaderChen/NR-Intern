@@ -3,6 +3,7 @@ package filestore
 import (
 	"AgenticService/src/domain"
 	"AgenticService/src/internal/valueutil"
+	"AgenticService/src/ports"
 	"bufio"
 	"bytes"
 	"context"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -63,6 +65,12 @@ type SessionRepository struct {
 	locks [64]sync.Mutex
 	// indexes 是各 session transcript 的位置索引，見 session_index.go。
 	indexes indexCache[*entryIndex]
+	// metadata 是各 session.json 最近一次解碼的結果，見 session_metadata.go。
+	metadata sessionMetadata
+	// syncFile 只供測試觀察落盤時機；nil 使用 (*os.File).Sync。
+	syncFile func(*os.File) error
+	// writeFile 只供測試模擬寫到一半的失敗；nil 使用 (*os.File).Write。
+	writeFile func(*os.File, []byte) (int, error)
 }
 
 // SetProjectRoots 注入根目錄解析。傳入 nil 會回到單一根目錄的行為。
@@ -154,6 +162,11 @@ func NewSessionRepository(dataDir string) (*SessionRepository, error) {
 }
 
 func (r *SessionRepository) Create(ctx context.Context, agentID string, input domain.CreateSessionInput) (domain.Session, error) {
+	return r.create(ctx, agentID, input, nil)
+}
+
+// create 建立對話。fill 可以在對話出現在清單之前放入內容；失敗時移除整個目錄。
+func (r *SessionRepository) create(ctx context.Context, agentID string, input domain.CreateSessionInput, fill func(directory string, session *domain.Session) error) (domain.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.Session{}, err
 	}
@@ -223,6 +236,15 @@ func (r *SessionRepository) Create(ctx context.Context, agentID string, input do
 	if session.Pinned {
 		session.PinnedAt = &now
 	}
+	if fill != nil {
+		if err := fill(directory, &session); err != nil {
+			return domain.Session{}, errors.Join(err, os.RemoveAll(directory))
+		}
+		if err := r.writeSessionLocked(session); err != nil {
+			return domain.Session{}, errors.Join(err, os.RemoveAll(directory))
+		}
+		return session, nil
+	}
 	lock := r.sessionLock(sessionID)
 	lock.Lock()
 	defer lock.Unlock()
@@ -283,16 +305,12 @@ func (r *SessionRepository) Get(ctx context.Context, sessionID string) (domain.S
 	if err != nil {
 		return domain.Session{}, err
 	}
-	data, err := os.ReadFile(filepath.Join(directory, sessionMetadataFile))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return domain.Session{}, fmt.Errorf("%w: session %q", domain.ErrNotFound, sessionID)
-		}
-		return domain.Session{}, fmt.Errorf("read session: %w", err)
+	session, err := r.metadata.read(filepath.Join(directory, sessionMetadataFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return domain.Session{}, fmt.Errorf("%w: session %q", domain.ErrNotFound, sessionID)
 	}
-	var session domain.Session
-	if err := json.Unmarshal(data, &session); err != nil {
-		return domain.Session{}, fmt.Errorf("decode session: %w", err)
+	if err != nil {
+		return domain.Session{}, err
 	}
 	// transcript 的 append 不重寫 session.json，因此最後活動時間取兩者較晚者。
 	if info, statErr := os.Stat(filepath.Join(directory, sessionEntriesFile)); statErr == nil {
@@ -301,6 +319,24 @@ func (r *SessionRepository) Get(ctx context.Context, sessionID string) (domain.S
 		}
 	}
 	return session, nil
+}
+
+// requireSession 只確認 Session 存在。讀寫 transcript 不需要中繼資料，每一步都解碼一次沒有用途。
+func (r *SessionRepository) requireSession(ctx context.Context, sessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory, err := r.sessionDir(sessionID)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(directory, sessionMetadataFile)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: session %q", domain.ErrNotFound, sessionID)
+		}
+		return fmt.Errorf("read session: %w", err)
+	}
+	return nil
 }
 
 func (r *SessionRepository) Update(ctx context.Context, session domain.Session) error {
@@ -340,6 +376,7 @@ func (r *SessionRepository) Delete(ctx context.Context, sessionID string) error 
 	if err := os.RemoveAll(directory); err != nil {
 		return fmt.Errorf("delete session: %w", err)
 	}
+	r.metadata.forget(filepath.Join(directory, sessionMetadataFile))
 	r.mu.Lock()
 	r.indexes.delete(sessionID)
 	r.mu.Unlock()
@@ -347,68 +384,95 @@ func (r *SessionRepository) Delete(ctx context.Context, sessionID string) error 
 }
 
 func (r *SessionRepository) AppendEntry(ctx context.Context, sessionID string, entry domain.SessionEntry) (domain.SessionEntry, error) {
-	if err := ctx.Err(); err != nil {
+	saved, err := r.AppendEntries(ctx, sessionID, []domain.SessionEntry{entry})
+	if err != nil {
 		return domain.SessionEntry{}, err
+	}
+	return saved[0], nil
+}
+
+// AppendEntries 依序附加多筆 entry，只寫入一次並等待一次落盤；返回時全部已落盤。
+// 無法編碼時回報 ErrInvalidInput，且檔案沒有任何變動。
+func (r *SessionRepository) AppendEntries(ctx context.Context, sessionID string, entries []domain.SessionEntry) ([]domain.SessionEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
 	}
 	directory, err := r.sessionDir(sessionID)
 	if err != nil {
-		return domain.SessionEntry{}, err
+		return nil, err
 	}
 	lock := r.sessionLock(sessionID)
 	lock.Lock()
 	defer lock.Unlock()
-	session, err := r.Get(ctx, sessionID)
-	if err != nil {
-		return domain.SessionEntry{}, err
-	}
-	sequence, err := r.nextSequenceLocked(ctx, sessionID, filepath.Join(directory, sessionEntriesFile))
-	if err != nil {
-		return domain.SessionEntry{}, err
-	}
-	if strings.TrimSpace(entry.ID) == "" {
-		entry.ID = domain.NewID("entry")
-	}
-	entry.SessionID = sessionID
-	entry.Sequence = sequence
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now().UTC()
-	}
-	if entry.Message != nil {
-		entry.Message.SessionID = sessionID
-		if entry.Message.CreatedAt.IsZero() {
-			entry.Message.CreatedAt = entry.CreatedAt
-		}
-	}
-	entry = withoutPersistedReasoning(entry)
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return domain.SessionEntry{}, fmt.Errorf("encode session entry: %w", err)
+	if err := r.requireSession(ctx, sessionID); err != nil {
+		return nil, err
 	}
 	entriesPath := filepath.Join(directory, sessionEntriesFile)
+	sequence, err := r.nextSequenceLocked(ctx, sessionID, entriesPath)
+	if err != nil {
+		return nil, err
+	}
+	saved := make([]domain.SessionEntry, len(entries))
+	records := make([]indexedEntry, len(entries))
+	buffer := lineBuffers.Get().(*bytes.Buffer)
+	buffer.Reset()
+	defer keepLineBuffer(buffer)
+	encoder := json.NewEncoder(buffer)
+	for i, entry := range entries {
+		if strings.TrimSpace(entry.ID) == "" {
+			entry.ID = domain.NewID("entry")
+		}
+		entry.SessionID = sessionID
+		entry.Sequence = sequence + int64(i)
+		if entry.CreatedAt.IsZero() {
+			entry.CreatedAt = time.Now().UTC()
+		}
+		if entry.Message != nil {
+			entry.Message.SessionID = sessionID
+			if entry.Message.CreatedAt.IsZero() {
+				entry.Message.CreatedAt = entry.CreatedAt
+			}
+		}
+		entry = withoutPersistedReasoning(entry)
+		offset := buffer.Len()
+		// 內容與 json.Marshal 相同，並附上換行。
+		if err := encoder.Encode(entry); err != nil {
+			return nil, fmt.Errorf("%w: encode session entry: %w", domain.ErrInvalidInput, err)
+		}
+		saved[i] = entry
+		records[i] = indexedEntry{sequence: entry.Sequence, entryType: entry.Type, offset: int64(offset),
+			user: entry.Type == domain.SessionEntryMessage && entry.Message != nil && entry.Message.Role == "user"}
+	}
+	payload := buffer.Bytes()
 	file, err := os.OpenFile(entriesPath, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o640)
 	if err != nil {
-		return domain.SessionEntry{}, fmt.Errorf("open session transcript: %w", err)
+		return nil, fmt.Errorf("open session transcript: %w", err)
 	}
 	defer file.Close()
 	before, err := file.Stat()
 	if err != nil {
-		return domain.SessionEntry{}, fmt.Errorf("stat opened session transcript: %w", err)
+		return nil, fmt.Errorf("stat opened session transcript: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return domain.SessionEntry{}, err
+		return nil, err
 	}
-	payload := append(data, '\n')
 	separator := 0
 	if before.Size() > 0 {
 		var tail [1]byte
 		if _, err := file.ReadAt(tail[:], before.Size()-1); err != nil {
-			return domain.SessionEntry{}, fmt.Errorf("read session transcript boundary: %w", err)
+			return nil, fmt.Errorf("read session transcript boundary: %w", err)
 		}
 		if tail[0] != '\n' {
 			// 合法 JSON 尾筆可以沒有換行，但新 entry 仍必須從下一行開始。
 			payload = append([]byte{'\n'}, payload...)
 			separator = 1
 		}
+	}
+	for i := range records {
+		records[i].offset += before.Size() + int64(separator)
 	}
 	// 任何寫入／Sync 失敗都可能留下尾筆；後續取號必須重掃，不能重用舊序號。
 	indexed := false
@@ -419,29 +483,60 @@ func (r *SessionRepository) AppendEntry(ctx context.Context, sessionID string, e
 			r.mu.Unlock()
 		}
 	}()
-	if _, err := file.Write(payload); err != nil {
-		_ = file.Close()
-		return domain.SessionEntry{}, fmt.Errorf("append session transcript: %w", err)
+	if written, err := r.write(file, payload); err != nil {
+		if written > 0 {
+			err = errors.Join(err, r.undoPartialAppend(file, before.Size(), int64(written)))
+		}
+		return nil, fmt.Errorf("append session transcript: %w", err)
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return domain.SessionEntry{}, fmt.Errorf("sync session transcript: %w", err)
+	if err := r.sync(file); err != nil {
+		return nil, fmt.Errorf("sync session transcript: %w", err)
 	}
 	after, err := file.Stat()
 	if err != nil {
-		return domain.SessionEntry{}, fmt.Errorf("stat appended session transcript: %w", err)
+		return nil, fmt.Errorf("stat appended session transcript: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return domain.SessionEntry{}, fmt.Errorf("close session transcript: %w", err)
+		return nil, fmt.Errorf("close session transcript: %w", err)
 	}
 	// 索引就地延長，不必為了下一次讀取重掃整個檔案。
-	r.noteAppendedEntry(sessionID, sequence, entry.Type, before, after, len(data)+1, separator)
+	r.noteAppendedEntries(sessionID, records, before, after, len(payload))
 	indexed = true
 	// 這裡刻意不重寫 session.json。一次 run 會 append 十幾筆 entry，
 	// 每筆都做一次完整 marshal + 暫存檔 + rename 只為了更新 UpdatedAt，
 	// 是長 session 變慢的主因之一。UpdatedAt 改由讀取時併入 transcript 的 mtime。
-	_ = session
-	return entry, nil
+	return saved, nil
+}
+
+// undoPartialAppend 移除自己剛寫入的半筆內容，例如磁碟寫滿。留著它會讓整個對話從此無法讀寫，釋出空間也不會恢復。
+// 寫入前的長度是在同一個檔案上確認的，因此只移除這次的內容；長度對不上代表有其他寫入，保留原檔。
+// 來源不明的不完整尾筆不在此處理，仍拒絕追加並保留原檔。
+func (r *SessionRepository) undoPartialAppend(file *os.File, size, written int64) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != size+written {
+		return fmt.Errorf("session transcript changed while appending")
+	}
+	if err := file.Truncate(size); err != nil {
+		return err
+	}
+	return r.sync(file)
+}
+
+func (r *SessionRepository) write(file *os.File, data []byte) (int, error) {
+	if r.writeFile != nil {
+		return r.writeFile(file, data)
+	}
+	return file.Write(data)
+}
+
+func (r *SessionRepository) sync(file *os.File) error {
+	if r.syncFile != nil {
+		return r.syncFile(file)
+	}
+	return file.Sync()
 }
 
 // entryHeader 讓掃描 transcript 時能先判斷是否需要完整解碼。
@@ -505,7 +600,7 @@ func (r *SessionRepository) scanEntries(ctx context.Context, sessionID string, a
 	if err != nil {
 		return err
 	}
-	if _, err := r.Get(ctx, sessionID); err != nil {
+	if err := r.requireSession(ctx, sessionID); err != nil {
 		return err
 	}
 	file, err := os.Open(filepath.Join(directory, sessionEntriesFile))
@@ -542,12 +637,12 @@ func (r *SessionRepository) scanEntries(ctx context.Context, sessionID string, a
 	return nil
 }
 
-// ListEntriesAfter 只讀取序號大於 afterSequence 的部分。
+// ListEntriesAfter 只讀取序號大於 afterSequence 的部分，而且只解碼 domain.SessionEntry.ForHistory 保留的內容。
 //
 // 用索引直接 seek 到起點，不從檔頭掃起：壓縮後每個 turn 需要的通常只是最後幾筆，
 // 但檔案本身不會因為壓縮而變小，從頭掃的成本會隨 session 長度無上限成長。
 func (r *SessionRepository) ListEntriesAfter(ctx context.Context, sessionID string, afterSequence int64) ([]domain.SessionEntry, error) {
-	entries, _, err := r.entriesPage(ctx, sessionID, afterSequence, 0)
+	entries, _, _, err := r.entriesPage(ctx, sessionID, afterSequence, 0, historyView)
 	return entries, err
 }
 
@@ -555,22 +650,40 @@ func (r *SessionRepository) ListEntriesAfter(ctx context.Context, sessionID stri
 //
 // limit <= 0 表示不限筆數。剩餘筆數由索引直接得出，不需要為了 has_more 多讀一次檔案。
 func (r *SessionRepository) ListEntriesPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, bool, error) {
-	return r.entriesPage(ctx, sessionID, afterSequence, limit)
+	entries, _, hasMore, err := r.entriesPage(ctx, sessionID, afterSequence, limit, fullView)
+	return entries, hasMore, err
 }
 
-func (r *SessionRepository) entriesPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, bool, error) {
+// ListConversationPage 與 ListEntriesPage 讀取相同範圍，但只解碼畫面需要的內容。
+// 工具結果佔了 transcript 絕大部分體積，略過的紀錄只讀到行首的型別為止。
+func (r *SessionRepository) ListConversationPage(ctx context.Context, sessionID string, afterSequence int64, limit int) ([]domain.SessionEntry, int64, bool, error) {
+	return r.entriesPage(ctx, sessionID, afterSequence, limit, conversationView)
+}
+
+// entryView 決定讀取紀錄時解碼哪些內容。
+type entryView int
+
+const (
+	fullView entryView = iota
+	conversationView
+	historyView
+)
+
+// entriesPage 另外回傳讀到的最後序號：只取畫面內容時，略過的紀錄仍要推進分頁位置。
+func (r *SessionRepository) entriesPage(ctx context.Context, sessionID string, afterSequence int64, limit int, view entryView) ([]domain.SessionEntry, int64, bool, error) {
+	last := afterSequence
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, last, false, err
 	}
 	lock := r.sessionLock(sessionID)
 	lock.Lock()
 	defer lock.Unlock()
 	directory, err := r.sessionDir(sessionID)
 	if err != nil {
-		return nil, false, err
+		return nil, last, false, err
 	}
-	if _, err := r.Get(ctx, sessionID); err != nil {
-		return nil, false, err
+	if err := r.requireSession(ctx, sessionID); err != nil {
+		return nil, last, false, err
 	}
 	path := filepath.Join(directory, sessionEntriesFile)
 	index, indexErr := r.entryIndexFor(ctx, sessionID, path)
@@ -584,18 +697,34 @@ func (r *SessionRepository) entriesPage(ctx context.Context, sessionID string, a
 				return nil
 			})
 		if scanErr != nil {
-			return nil, false, scanErr
+			return nil, last, false, scanErr
 		}
-		if limit > 0 && len(entries) > limit {
-			return entries[:limit], true, nil
+		hasMore := limit > 0 && len(entries) > limit
+		if hasMore {
+			entries = entries[:limit]
 		}
-		return entries, false, nil
+		if len(entries) > 0 {
+			last = entries[len(entries)-1].Sequence
+		}
+		switch view {
+		case conversationView:
+			entries = domain.ConversationEntries(entries)
+		case historyView:
+			for index, entry := range entries {
+				entries[index] = entry.ForHistory()
+			}
+		}
+		return entries, last, hasMore, nil
 	}
 	r.mu.Lock()
 	offset, remaining := index.offsetAfter(afterSequence)
+	var headers []entryHeader
+	if view == historyView {
+		headers = index.headersAfter(afterSequence)
+	}
 	r.mu.Unlock()
 	if remaining == 0 {
-		return []domain.SessionEntry{}, false, nil
+		return []domain.SessionEntry{}, last, false, nil
 	}
 	wanted := remaining
 	hasMore := false
@@ -603,17 +732,154 @@ func (r *SessionRepository) entriesPage(ctx context.Context, sessionID string, a
 		wanted = limit
 		hasMore = true
 	}
-	entries := make([]domain.SessionEntry, 0, wanted)
-	if err := r.readEntriesAt(ctx, path, offset, wanted, func(entry domain.SessionEntry) {
-		entries = append(entries, entry)
-	}); err != nil {
-		return nil, false, err
+	if view == conversationView {
+		entries := []domain.SessionEntry{}
+		err := r.readEntryLinesAt(ctx, path, offset, wanted, func(line []byte) error {
+			entry, sequence, keep, err := decodeConversationEntry(line)
+			if err != nil {
+				return err
+			}
+			last = sequence
+			if keep {
+				entries = append(entries, entry)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, last, false, err
+		}
+		return entries, last, hasMore, nil
 	}
-	return entries, hasMore, nil
+	entries := make([]domain.SessionEntry, 0, wanted)
+	decode := decodeEntry
+	if view == historyView {
+		// 序號與型別取自索引：過半的紀錄與歷史無關，連行首都不必解析。
+		omitted := ports.OmittedContent(ctx)
+		decode = func(line []byte) (domain.SessionEntry, error) {
+			return decodeHistoryEntry(line, headers[len(entries)], omitted)
+		}
+	}
+	if err := r.readEntryLinesAt(ctx, path, offset, wanted, func(line []byte) error {
+		entry, err := decode(line)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry)
+		return nil
+	}); err != nil {
+		return nil, last, false, err
+	}
+	if len(entries) > 0 {
+		last = entries[len(entries)-1].Sequence
+	}
+	return entries, last, hasMore, nil
+}
+
+func decodeEntry(line []byte) (domain.SessionEntry, error) {
+	var entry domain.SessionEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return domain.SessionEntry{}, fmt.Errorf("decode session entry: %w", err)
+	}
+	return withoutPersistedReasoning(entry), nil
+}
+
+// historyEntry 以外層的同名欄位取代內嵌的欄位，讓附帶資料裡用不到的內容直接略過而不配置。
+type historyEntry struct {
+	domain.SessionEntry
+	Message *historyMessage `json:"message"`
+}
+
+type historyMessage struct {
+	domain.Message
+	Metadata domain.HistoryMetadata `json:"metadata"`
+}
+
+// shortHistoryEntry 另外略過訊息正文：已移出提示的工具結果可能有數 MB，不必為了換成一行說明而解碼。
+type shortHistoryEntry struct {
+	domain.SessionEntry
+	Message *struct {
+		historyMessage
+		Content skippedValue `json:"content"`
+	} `json:"message"`
+}
+
+type skippedValue struct{}
+
+func (*skippedValue) UnmarshalJSON([]byte) error { return nil }
+
+// decodeHistoryEntry 的結果與完整解碼後取 ForHistory 相同，但不含 omitted 所列訊息的正文。
+func decodeHistoryEntry(line []byte, header entryHeader, omitted map[int64]struct{}) (domain.SessionEntry, error) {
+	if !domain.HistoryEntryType(header.Type) {
+		return domain.SessionEntry{Sequence: header.Sequence, Type: header.Type}, nil
+	}
+	var value historyEntry
+	if _, found := omitted[header.Sequence]; found {
+		var short shortHistoryEntry
+		if err := json.Unmarshal(line, &short); err != nil {
+			return domain.SessionEntry{}, fmt.Errorf("decode session entry: %w", err)
+		}
+		value.SessionEntry = short.SessionEntry
+		if short.Message != nil {
+			value.Message = &short.Message.historyMessage
+		}
+	} else if err := json.Unmarshal(line, &value); err != nil {
+		return domain.SessionEntry{}, fmt.Errorf("decode session entry: %w", err)
+	}
+	entry := value.SessionEntry
+	if value.Message != nil {
+		message := value.Message.Message
+		message.Metadata = value.Message.Metadata.Map()
+		entry.Message = &message
+	}
+	return withoutPersistedReasoning(entry), nil
+}
+
+// decodeConversationEntry 解碼一筆畫面需要的紀錄；不需要的只回傳序號。
+func decodeConversationEntry(line []byte) (domain.SessionEntry, int64, bool, error) {
+	header, err := decodeEntryHeader(line)
+	if err != nil {
+		return domain.SessionEntry{}, 0, false, fmt.Errorf("decode session entry header: %w", err)
+	}
+	if !domain.ConversationEntryType(header.Type) {
+		return domain.SessionEntry{}, header.Sequence, false, nil
+	}
+	if header.Type == domain.SessionEntryMessage {
+		// 先只看角色與產出檔案，不為了丟棄工具結果而配置它的全文。
+		var probe struct {
+			Message struct {
+				Role     string `json:"role"`
+				IsError  bool   `json:"is_error"`
+				Metadata struct {
+					ProducedPaths json.RawMessage `json:"produced_paths"`
+				} `json:"metadata"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &probe) == nil && probe.Message.Role == "tool" && (probe.Message.IsError || len(probe.Message.Metadata.ProducedPaths) == 0) {
+			return domain.SessionEntry{}, header.Sequence, false, nil
+		}
+	}
+	var entry domain.SessionEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return domain.SessionEntry{}, 0, false, fmt.Errorf("decode session entry: %w", err)
+	}
+	entry, keep := withoutPersistedReasoning(entry).ForConversation()
+	return entry, header.Sequence, keep, nil
 }
 
 // readEntriesAt 從指定位移解碼最多 count 筆 entry。
 func (r *SessionRepository) readEntriesAt(ctx context.Context, path string, offset int64, count int, visit func(domain.SessionEntry)) error {
+	return r.readEntryLinesAt(ctx, path, offset, count, func(line []byte) error {
+		entry, err := decodeEntry(line)
+		if err != nil {
+			return err
+		}
+		visit(entry)
+		return nil
+	})
+}
+
+// readEntryLinesAt 從指定位移逐行讀取最多 count 筆；line 只在 visit 期間有效。
+func (r *SessionRepository) readEntryLinesAt(ctx context.Context, path string, offset int64, count int, visit func(line []byte) error) error {
 	file, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -627,11 +893,9 @@ func (r *SessionRepository) readEntriesAt(ctx context.Context, path string, offs
 		if read >= count {
 			return errStopReading
 		}
-		var entry domain.SessionEntry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return fmt.Errorf("decode session entry: %w", err)
+		if err := visit(line); err != nil {
+			return err
 		}
-		visit(withoutPersistedReasoning(entry))
 		read++
 		if read >= count {
 			return errStopReading
@@ -662,7 +926,7 @@ func (r *SessionRepository) LatestEntryOfType(ctx context.Context, sessionID, en
 	if dirErr != nil {
 		return domain.SessionEntry{}, dirErr
 	}
-	if _, err := r.Get(ctx, sessionID); err != nil {
+	if err := r.requireSession(ctx, sessionID); err != nil {
 		return domain.SessionEntry{}, err
 	}
 	path := filepath.Join(directory, sessionEntriesFile)
@@ -721,7 +985,7 @@ func (r *SessionRepository) listEntriesLocked(ctx context.Context, sessionID str
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.Get(ctx, sessionID); err != nil {
+	if err := r.requireSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
 	file, err := os.Open(filepath.Join(directory, sessionEntriesFile))
@@ -776,6 +1040,93 @@ func (r *SessionRepository) ListRecentMessages(ctx context.Context, sessionID st
 	lock := r.sessionLock(sessionID)
 	lock.Lock()
 	defer lock.Unlock()
+	return r.recentMessagesLocked(ctx, sessionID, limit)
+}
+
+// VisitUserMessages 由新到舊走訪仍屬於對話的使用者訊息，visit 回傳 false 時停止。
+//
+// 工具檢索每個 Run 都需要最近幾則使用者訊息；長任務的一次要求之間可能隔著上百則工具輸出，
+// 位置索引直接指出是哪幾行，不必為此解碼它們。遇到撤回紀錄時改由完整範圍判斷。
+func (r *SessionRepository) VisitUserMessages(ctx context.Context, sessionID string, visit func(domain.Message) bool) error {
+	lock := r.sessionLock(sessionID)
+	lock.Lock()
+	defer lock.Unlock()
+	directory, err := r.sessionDir(sessionID)
+	if err != nil {
+		return err
+	}
+	if err := r.requireSession(ctx, sessionID); err != nil {
+		return err
+	}
+	path := filepath.Join(directory, sessionEntriesFile)
+	visited := 0
+	index, err := r.entryIndexFor(ctx, sessionID, path)
+	if err == nil && len(index.records) == 0 {
+		return nil
+	}
+	var file *os.File
+	if err == nil {
+		file, err = os.Open(path)
+	}
+	if err == nil {
+		defer file.Close()
+		retracted, known := index.kind(domain.SessionEntryMessagesRetracted)
+		position := len(index.records) - 1
+		for ; position >= 0; position-- {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			record := index.records[position]
+			if known && record.kind == retracted {
+				break
+			}
+			if !record.user {
+				continue
+			}
+			end := index.size
+			if position+1 < len(index.records) {
+				end = index.records[position+1].offset
+			}
+			line := make([]byte, end-record.offset)
+			if _, err := file.ReadAt(line, record.offset); err != nil && !errors.Is(err, io.EOF) {
+				return fmt.Errorf("read session transcript: %w", err)
+			}
+			var entry domain.SessionEntry
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return fmt.Errorf("decode session entry: %w", err)
+			}
+			if entry.Message == nil || entry.Message.Role != "user" {
+				continue
+			}
+			visited++
+			if !visit(*withoutPersistedReasoning(entry).Message) {
+				return nil
+			}
+		}
+		if position < 0 {
+			return nil
+		}
+	}
+	messages, err := r.listMessagesLocked(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	for _, message := range slices.Backward(messages) {
+		if message.Role != "user" {
+			continue
+		}
+		if visited > 0 {
+			visited--
+			continue
+		}
+		if !visit(message) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (r *SessionRepository) recentMessagesLocked(ctx context.Context, sessionID string, limit int) ([]domain.Message, error) {
 	if limit <= 0 {
 		return r.listMessagesLocked(ctx, sessionID)
 	}
@@ -783,7 +1134,7 @@ func (r *SessionRepository) ListRecentMessages(ctx context.Context, sessionID st
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.Get(ctx, sessionID); err != nil {
+	if err := r.requireSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(directory, sessionEntriesFile)
@@ -854,24 +1205,26 @@ func (r *SessionRepository) ListMessages(ctx context.Context, sessionID string) 
 }
 
 func (r *SessionRepository) listMessagesLocked(ctx context.Context, sessionID string) ([]domain.Message, error) {
-	entries, err := r.listEntriesLocked(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	messages := make([]domain.Message, 0, len(entries))
-	for _, entry := range entries {
+	messages := []domain.Message{}
+	// 工具執行紀錄與訊息裡的工具結果是同一份內容，只取訊息時不必解碼第二份。
+	err := r.scanEntries(ctx, sessionID, func(header entryHeader) bool {
+		return header.Type == domain.SessionEntryMessage || header.Type == domain.SessionEntryMessagesRetracted
+	}, func(entry domain.SessionEntry) error {
 		// 撤回記錄把訊息串截到指定訊息之前：重新提問時，上一次的問題、回答與
 		// 工具過程都不再屬於這個對話，但原始 entry 仍留在 transcript 供稽核。
 		if from := domain.RetractedFromMessageID(entry); from != "" {
 			if index := indexOfMessageID(messages, from); index >= 0 {
 				messages = messages[:index]
 			}
-			continue
+			return nil
 		}
-		if entry.Type != domain.SessionEntryMessage || entry.Message == nil {
-			continue
+		if entry.Message != nil {
+			messages = append(messages, *entry.Message)
 		}
-		messages = append(messages, *entry.Message)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return messages, nil
 }
@@ -976,13 +1329,16 @@ func (r *SessionRepository) nextSequenceLocked(ctx context.Context, sessionID st
 // readJSONLines 不使用 bufio.Scanner 的固定 token 上限。Tool arguments 在 Provider
 // 解碼後重新 JSON 編碼，跳脫字元可能讓單筆 entry 比原始模型事件大數倍；固定 8 MiB
 // 上限會讓一筆合法 entry 毒化整個 append-only transcript。
+// 傳給 visit 的內容只在呼叫期間有效，需要保留時必須自行複製。
 func readJSONLines(ctx context.Context, reader io.Reader, visit func([]byte) error) error {
-	buffered := bufio.NewReaderSize(reader, 64*1024)
+	buffered := borrowLineReader(reader)
+	defer returnLineReader(buffered)
+	var long []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, err := buffered.ReadBytes('\n')
+		line, err := readTranscriptLine(buffered, &long)
 		line = bytes.TrimSpace(line)
 		if len(line) > 0 {
 			if visitErr := visit(line); visitErr != nil {
@@ -996,6 +1352,21 @@ func readJSONLines(ctx context.Context, reader io.Reader, visit func([]byte) err
 			return err
 		}
 	}
+}
+
+// readTranscriptLine 讀取一行，不為每一行配置新的記憶體。
+// 回傳內容只在下一次讀取前有效；超過緩衝區的長行會放在 long，並沿用同一塊記憶體。
+func readTranscriptLine(reader *bufio.Reader, long *[]byte) ([]byte, error) {
+	line, err := reader.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return line, err
+	}
+	*long = append((*long)[:0], line...)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		line, err = reader.ReadSlice('\n')
+		*long = append(*long, line...)
+	}
+	return *long, err
 }
 
 func (r *SessionRepository) writeSessionLocked(session domain.Session) error {
@@ -1019,5 +1390,6 @@ func (r *SessionRepository) writeSessionLocked(session domain.Session) error {
 		_ = os.Remove(temporary)
 		return fmt.Errorf("replace session: %w", err)
 	}
+	r.metadata.forget(target)
 	return nil
 }

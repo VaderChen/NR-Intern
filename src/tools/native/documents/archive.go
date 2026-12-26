@@ -111,6 +111,36 @@ func (a *officeArchive) read(name string) ([]byte, error) {
 	return data, nil
 }
 
+// stream 邊解壓邊讀取部件，呼叫端可以在取得所需內容後提早結束。
+func (a *officeArchive) stream(name string) (*limitedPart, error) {
+	file := a.entries[path.Clean(name)]
+	if file == nil {
+		return nil, fmt.Errorf("Open XML part not found: %s", name)
+	}
+	reader, err := file.Open()
+	if err != nil {
+		return nil, fmt.Errorf("open Open XML part %s: %w", name, err)
+	}
+	return &limitedPart{ReadCloser: reader, name: name}, nil
+}
+
+// limitedPart 限制解析的內容量（與一次讀完的上限相同）以及解壓的總量。
+type limitedPart struct {
+	io.ReadCloser
+	name    string
+	total   int64
+	skipped int64
+}
+
+func (p *limitedPart) Read(buffer []byte) (int, error) {
+	if p.total-p.skipped > maxExpandedEntryBytes || p.total > maxStreamedEntryBytes {
+		return 0, fmt.Errorf("Open XML part %s exceeds the expanded-size limit", p.name)
+	}
+	count, err := p.ReadCloser.Read(buffer)
+	p.total += int64(count)
+	return count, err
+}
+
 func officeMetadata(archive *officeArchive) map[string]string {
 	metadata := map[string]string{}
 	for _, name := range []string{"docProps/core.xml", "docProps/app.xml"} {

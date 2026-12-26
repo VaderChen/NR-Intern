@@ -81,6 +81,10 @@ const state = {
   runStartedAt: new Map(),
   // producedFiles: operationID -> 這一輪實際寫出的檔案絕對路徑。
   producedFiles: new Map(),
+  // fileRestores: operationID -> 還原後可用來取消的 ID；只留在這個畫面。
+  fileRestores: new Map(),
+  // loadedConversation: 畫面上已依紀錄建好、截至最後一個已結束 Run 的位置。
+  loadedConversation: null,
   // userQuestionID: 目前正在等待回答的問題；空字串代表沒有。
   userQuestionID: "",
   // compactResultSessionId: 壓縮結果訊息屬於哪個 Session。
@@ -145,6 +149,7 @@ const translate = (source) => window.NRInternI18n?.t(source) ?? source;
 const scheduleWeekdayNames = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
 const scheduleRefreshIntervalMilliseconds = 30_000;
 const activeRunStatuses = new Set(["queued", "running", "paused", "waiting_approval"]);
+const activeRunStatusQuery = [...activeRunStatuses].join(",");
 const waitingForModelPrefix = "等待模型回應";
 // stalledRunIndicatorDelayMilliseconds 是「文字停了多久算又在等」。
 // 太短會在串流的字與字之間閃動，太長則讓靜止期無法辨識。
@@ -170,9 +175,12 @@ const richContentSource = window.RichTextRenderer.source;
 const maxPendingAttachments = 16;
 const maxAttachmentBytes = 8 * 1024 * 1024;
 const messageAutoScrollThresholdRatio = 0.03;
-const fallbackContextWindowTokens = 256 * 1024;
+const liveMessageHeightStep = 96;
+
 const backendRefreshIntervalMilliseconds = 4000;
 const backendStartupRefreshIntervalMilliseconds = 200;
+// 視窗隱藏且後端正常時沒有畫面要更新，只需偶爾確認；後端異常時維持原本的頻率。
+const backendHiddenRefreshIntervalMilliseconds = 30_000;
 const providerUsageUIRefreshIntervalMilliseconds = 30_000;
 const reverseProxyRefreshIntervalMilliseconds = 3_000;
 const memoStorageKey = "nrIntern.memo.v1";
@@ -196,6 +204,7 @@ const promptComposition = {
 };
 let chatDragDepth = 0;
 let messageScrollFrame = 0;
+let liveReserve = { message: null, slack: 0 };
 let backendRefreshTimer = 0;
 let providerOAuthPollTimer = 0;
 let backendFastPollUntil = Date.now() + 5000;
@@ -241,7 +250,7 @@ function syncLocalizedDefaultServiceName() {
 function applyUILanguage(value, persist = true) {
   const uiLanguage = normalizedUILanguage(value);
   if (persist) localStorage.setItem("uiLanguage", uiLanguage);
-  window.NRInternI18n?.setLanguage(uiLanguage);
+  void window.NRInternI18n?.setLanguage(uiLanguage);
   if ($("settingUILanguage")) $("settingUILanguage").value = uiLanguage;
   syncLocalizedDefaultServiceName();
   return uiLanguage;
@@ -283,6 +292,12 @@ function normalizedServiceSettings(value = {}) {
     tool_call_mode: (value.tool_call_mode ?? current.tool_call_mode) === "instruction" ? "instruction" : "native",
     // 預設 true：舊的後端沒有這個欄位時，畫面要顯示實際生效的行為。
     tool_retrieval: Boolean(value.tool_retrieval ?? current.tool_retrieval ?? true),
+    // 預設 true，理由同上。
+    project_documents: Boolean(value.project_documents ?? current.project_documents ?? true),
+    image_input: Boolean(value.image_input ?? current.image_input ?? true),
+    pdf_input: Boolean(value.pdf_input ?? current.pdf_input ?? false),
+    file_history: Boolean(value.file_history ?? current.file_history ?? true),
+    subtasks: Boolean(value.subtasks ?? current.subtasks ?? false),
     // 回憶空間仍在設計中，預設關閉。
     memory_space: Boolean(value.memory_space ?? current.memory_space ?? false),
     // 記憶體隔離專案已經完成，預設開啟；舊後端沒有這個欄位時也要顯示成開啟，
@@ -311,6 +326,11 @@ function applyServiceSettings(value, { fields = true } = {}) {
     $("settingExtendedTools").checked = settings.extended_tools;
     $("settingInstructionToolCalls").checked = settings.tool_call_mode === "instruction";
     $("settingToolRetrieval").checked = settings.tool_retrieval;
+    $("settingProjectDocuments").checked = settings.project_documents;
+    $("settingImageInput").checked = settings.image_input;
+    $("settingPDFInput").checked = settings.pdf_input;
+    $("settingFileHistory").checked = settings.file_history;
+    $("settingSubtasks").checked = settings.subtasks;
   }
   if ($("settingMemoryIsolatedProjects")) {
     $("settingMemoryIsolatedProjects").checked = settings.memory_isolated_projects;
@@ -341,7 +361,7 @@ function syncNotificationUIAvailability() {
   if (enabled) return;
   state.notifications = [];
   closeNotificationPopover();
-  renderNotifications();
+  renderNotifications({ background: true });
 }
 
 // 關閉對外網路時，私有網段的選項沒有意義，直接停用避免誤會成兩個獨立開關。
@@ -352,7 +372,12 @@ function syncHTTPFetchSettingFields() {
 
 function installDialogDragGuards() {
   const beginGesture = (event, inputKind) => {
-    if (event.button !== 0 || dialogPointerGesture.dialog) return;
+    if (event.button !== 0) return;
+    // pointerdown 是新手勢；原生選單可能吞掉上一輪 pointerup，不能沿用舊起點。
+    // 同一手勢的相容 mousedown 則不可覆蓋 pointer 狀態。
+    if (inputKind === "mouse" && dialogPointerGesture.inputKind === "pointer") return;
+    clearGesture();
+    dialogPointerGesture.suppressClickFor = null;
     const dialog = event.target.closest?.("dialog[open]");
     if (!dialog || event.target === dialog) return;
     dialogPointerGesture.dialog = dialog;
@@ -402,6 +427,9 @@ function installDialogDragGuards() {
   document.addEventListener("click", (event) => {
     const dialog = event.target.closest?.("dialog[open]") || (event.target.matches?.("dialog[open]") ? event.target : null);
     if (!dialog || dialogPointerGesture.suppressClickFor !== dialog) return;
+    // 瀏覽器已判定為控制項 click 時，保留其原生啟用行為。
+    // 觸控板點擊常有微小位移；4px 的文字拖曳門檻不可取消表單送出。
+    if (event.target.closest?.("button, input, select, textarea, a[href], [role='button']")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
   }, true);
@@ -904,7 +932,16 @@ function cancelForceHold({ released = false } = {}) {
     forceHoldTimer = 0;
   }
   force.classList.remove("is-holding");
-  if (wasHolding && released) toast(translate("請按住 2 秒才會強制刪除"));
+  if (wasHolding && released) toast(translate("長按 2 秒才會執行"));
+}
+
+// 定時檢查多半得到相同狀態。介面翻譯會改寫節點文字，因此與上次寫入的原文比較，不讀畫面。
+const statusTexts = new Map();
+function setStatusText(id, text) {
+  const value = String(text ?? "");
+  if (statusTexts.get(id) === value) return;
+  statusTexts.set(id, value);
+  $(id).textContent = value;
 }
 
 async function refreshBackend() {
@@ -926,13 +963,13 @@ async function refreshBackend() {
       : status.healthy
       ? (status.owned ? "後端執行中" : "已連接外部後端")
       : ["starting", "running"].includes(status.state) ? "啟動中" : "後端未啟動";
-    $("backendState").textContent = label;
-    $("managementBackendState").textContent = label;
-    $("backendURL").textContent = status.backend_url;
-    $("backendDetail").textContent = state.backendCompatibilityError
+    setStatusText("backendState", label);
+    setStatusText("managementBackendState", label);
+    setStatusText("backendURL", status.backend_url);
+    setStatusText("backendDetail", state.backendCompatibilityError
       || (status.last_error
       ? `錯誤：${status.last_error}`
-      : status.pid ? `PID ${status.pid}` : status.owned ? "由桌面程式管理" : "");
+      : status.pid ? `PID ${status.pid}` : status.owned ? "由桌面程式管理" : ""));
     for (const id of ["statusDot", "managementStatusDot"]) {
       $(id).className = `dot ${state.backendHealthy ? "ok" : "bad"}`;
     }
@@ -965,7 +1002,9 @@ function scheduleBackendRefresh() {
   const starting = !state.backendHealthy
     && (["starting", "running"].includes(state.backendLifecycleState) || Date.now() < backendFastPollUntil);
   backendRefreshTimer = window.setTimeout(refreshBackend,
-    starting ? backendStartupRefreshIntervalMilliseconds : backendRefreshIntervalMilliseconds);
+    starting ? backendStartupRefreshIntervalMilliseconds
+      : document.hidden && state.backendHealthy ? backendHiddenRefreshIntervalMilliseconds
+      : backendRefreshIntervalMilliseconds);
 }
 
 function resetWorkspace() {
@@ -1110,7 +1149,7 @@ async function loadProjects() {
 }
 
 // 排程是 Workspace 層級的獨立實體，不隨 Project 或 Session 一起載入。
-async function loadSchedules() {
+async function loadSchedules({ background = false } = {}) {
   if (!state.workspace) {
     state.schedules = [];
     renderSchedules();
@@ -1123,7 +1162,7 @@ async function loadSchedules() {
     // 後端未提供排程儲存時只顯示空清單，不打斷其他側邊欄內容。
     state.schedules = [];
   }
-  renderSchedules();
+  renderSchedules({ background });
   // 背景觸發的排程會建立新的對話；偵測到新的 Run 才重新抓 Session，避免定期輪詢整份清單。
   const triggered = state.schedules.some((schedule) => {
     const runID = schedule.last_run_id || "";
@@ -1630,7 +1669,16 @@ function toggleProjectSection() {
   renderNavigation();
 }
 
-function renderSchedules() {
+// 定時更新多半拿到相同內容；沒有變化就不重建清單，鍵盤焦點也不會因此消失。
+// 時間文字會隨日期改變（例如「今天」），所以日期也算在內。
+function renderedListKey(values) {
+  return JSON.stringify([values, state.backendHealthy, new Date().toDateString()]);
+}
+
+function renderSchedules({ background = false } = {}) {
+  const key = renderedListKey(state.schedules);
+  if (background && key === state.renderedSchedules) return;
+  state.renderedSchedules = key;
   const collapsed = state.scheduleSectionCollapsed;
   const toggle = $("scheduleToggle");
   toggle.setAttribute("aria-expanded", String(!collapsed));
@@ -1879,7 +1927,15 @@ function renderSessionUsage() {
   const title = hasCost
     ? `${translate("Session 累計用量")} · ${translate("估算成本")}\n${scope}`
     : `${translate("Session 累計用量")} · ${translate("尚未設定模型價格")}\n${scope}`;
-  control.title = exact ? `${exact} · ${title}` : title;
+  const cacheRead = Number(usage.cache_read_tokens) || 0;
+  const cacheInput = Number(usage.input_tokens) || 0;
+  // 只有上游回報命中量時才顯示；沒有回報不代表沒有快取。
+  const cacheLine = cacheRead > 0 && cacheInput > 0
+    ? `\n${translate("快取命中")} ${Math.min(100, Math.round(cacheRead / cacheInput * 100))}%`
+    : "";
+  const searches = Number(usage.web_searches) || 0;
+  const searchLine = searches > 0 ? `\n${translate("網路搜尋次數")} ${searches}` : "";
+  control.title = (exact ? `${exact} · ${title}` : title) + cacheLine + searchLine;
   control.setAttribute("aria-label", hasCost ? `${tokenText} · ${$("sessionUsageCost").textContent}` : tokenText);
 }
 
@@ -1973,11 +2029,8 @@ function contextUsageSnapshot() {
     && usage?.providerID === identity.providerID
     && usage?.model === identity.model;
   const inputTokens = usageMatches && Number.isFinite(Number(usage.inputTokens)) ? Number(usage.inputTokens) : null;
-  // 相容服務與 Codex 模型不一定提供 Context Window；未提供時以 256K 估算，
-  // 讓百分比仍算得出來。但這個假設要標示出來——實測有一台本機 Provider 沒宣告
-  // window，畫面顯示「31.5%」看起來很空，實際已經吃掉模型 64% 的容量。
   const declaredWindow = Number(capabilities?.context_window) > 0;
-  const contextWindow = declaredWindow ? Number(capabilities.context_window) : fallbackContextWindowTokens;
+  const contextWindow = declaredWindow ? Number(capabilities.context_window) : null;
   const maxOutputTokens = Number(capabilities?.max_output_tokens) > 0 ? Number(capabilities.max_output_tokens) : null;
   const percent = inputTokens !== null && contextWindow
     ? Math.max(0, Math.min(100, (inputTokens / contextWindow) * 100))
@@ -2005,16 +2058,13 @@ function renderContextUsage() {
   }
   const snapshot = contextUsageSnapshot();
   const percentText = snapshot.percent === null ? "-" : `${formatProviderUsagePercent(snapshot.percent)}%`;
-  // 未宣告 window 時整個百分比都是假設出來的，要讓使用者看得出來。
-  const estimated = snapshot.percent !== null && !snapshot.declaredWindow;
-  $("contextUsagePercent").textContent = estimated ? `${percentText}*` : percentText;
-  $("contextUsageDetailPercent").textContent = estimated ? `${percentText}*` : percentText;
+  $("contextUsagePercent").textContent = percentText;
+  $("contextUsageDetailPercent").textContent = percentText;
   syncCompactButton();
   $("contextUsageProvider").textContent = providerDisplayName(snapshot.providerID) || snapshot.providerID || "-";
   $("contextUsageModel").textContent = snapshot.model || "-";
   setTokenField("contextUsageInput", snapshot.inputTokens);
-  setTokenField("contextUsageLimit", snapshot.contextWindow,
-    snapshot.declaredWindow ? "" : `（${translate("未宣告，估算值")}）`);
+  setTokenField("contextUsageLimit", snapshot.contextWindow);
   setTokenField("contextUsageOutputLimit", snapshot.maxOutputTokens);
   setTokenField("contextUsageRemaining", snapshot.remainingTokens);
   const track = $("contextUsageTrack");
@@ -2032,9 +2082,15 @@ function renderContextUsage() {
   }
 }
 
-function recordContextUsage(usage, sessionID = state.session?.id, providerID = activeContextIdentity().providerID, model = activeContextIdentity().model) {
+function hasContextUsage(usage) {
   const inputTokens = Number(usage?.input_tokens);
-  if (!sessionID || !Number.isFinite(inputTokens) || inputTokens < 0) return;
+  return Number.isFinite(inputTokens) && inputTokens >= 0;
+}
+
+function recordContextUsage(usage, sessionID = state.session?.id, providerID = activeContextIdentity().providerID, model = activeContextIdentity().model) {
+  // 上游執行網路搜尋時，input_tokens 是多次推論的合計，不代表上下文長度。
+  const inputTokens = Number(usage?.request_tokens || usage?.input_tokens);
+  if (!sessionID || !hasContextUsage(usage)) return;
   state.contextUsage = {
     sessionID: String(sessionID),
     providerID: String(providerID || "").trim(),
@@ -2046,7 +2102,7 @@ function recordContextUsage(usage, sessionID = state.session?.id, providerID = a
   renderContextUsage();
 }
 
-async function loadContextCapabilities(sessionID = state.session?.id) {
+async function loadContextCapabilities(sessionID = state.session?.id, refresh = false) {
   const identity = activeContextIdentity();
   if (!sessionID || identity.sessionID !== sessionID || !identity.providerID) {
     state.contextCapabilities = null;
@@ -2054,23 +2110,23 @@ async function loadContextCapabilities(sessionID = state.session?.id) {
     return;
   }
   const cached = state.contextCapabilityCache[identity.key];
-  if (cached) {
+  if (cached?.context_window > 0 && !refresh) {
     state.contextCapabilities = cached;
     renderContextUsage();
     return;
   }
   const requestID = ++state.contextCapabilitiesRequest;
-  state.contextCapabilities = null;
+  state.contextCapabilities = cached || null;
   renderContextUsage();
   try {
     const query = identity.model ? `?model=${encodeURIComponent(identity.model)}` : "";
     const value = await request(`/api/v1/providers/${encodeURIComponent(identity.providerID)}/capabilities${query}`);
     const capabilities = { ...value, key: identity.key };
-    state.contextCapabilityCache[identity.key] = capabilities;
     if (requestID !== state.contextCapabilitiesRequest || activeContextIdentity().key !== identity.key) return;
+    state.contextCapabilityCache[identity.key] = capabilities;
     state.contextCapabilities = capabilities;
   } catch (_) {
-    if (requestID === state.contextCapabilitiesRequest) state.contextCapabilities = { key: identity.key };
+    if (requestID === state.contextCapabilitiesRequest && activeContextIdentity().key === identity.key) state.contextCapabilities = cached || { key: identity.key };
   }
   renderContextUsage();
 }
@@ -2127,7 +2183,7 @@ function toggleContextUsagePopover() {
   $("contextUsageButton").setAttribute("aria-expanded", String(opening));
   if (opening) {
     renderContextUsage();
-    void loadContextCapabilities();
+    void loadContextCapabilities(state.session?.id, true);
   }
 }
 
@@ -2685,7 +2741,7 @@ function sessionBusyError(error) {
 async function resyncActiveRun(sessionID) {
   if (!sessionID) return false;
   try {
-    const values = await request(`/api/v1/sessions/${encodeURIComponent(sessionID)}/runs`, { reconnects: 1 });
+    const values = await request(`/api/v1/runs?session_id=${encodeURIComponent(sessionID)}&status=${activeRunStatusQuery}`, { reconnects: 1 });
     const active = (Array.isArray(values) ? values : []).find((run) => activeRunStatuses.has(run.status));
     if (!active) return false;
     attachExistingRun(active);
@@ -2904,7 +2960,7 @@ async function selectSession(session) {
 async function restoreWorkspaceRun() {
   if (!state.workspace) return;
   try {
-    const values = await request("/api/v1/runs?status=queued,running,paused,waiting_approval", { reconnects: 1 });
+    const values = await request(`/api/v1/runs?status=${activeRunStatusQuery}`, { reconnects: 1 });
     const sessions = new Map(state.sessions.map((session) => [session.id, session]));
     const activeRuns = (Array.isArray(values) ? values : [])
       .filter((value) => sessions.has(value.session_id))
@@ -2984,7 +3040,8 @@ function chooseRunsToRestore(runs) {
 async function loadSessionRunState(sessionID) {
   if (!sessionID) return;
   try {
-    const values = await request(`/api/v1/runs?session_id=${encodeURIComponent(sessionID)}`);
+    // 已完成的 Run 佔長對話的絕大多數，這裡只需要進行中與可重試的。
+    const values = await request(`/api/v1/runs?session_id=${encodeURIComponent(sessionID)}&status=${activeRunStatusQuery},failed,canceled`);
     const runs = Array.isArray(values) ? values : [];
     const active = runs.find((value) => activeRunStatuses.has(value.status));
     // 啟動時選擇不恢復，只代表「不要自動切過去跟著看」，不代表這個 Run 不存在：
@@ -3045,9 +3102,23 @@ async function finishActiveRun(runState) {
   syncRunStateAliases();
   syncSelectedRunUI();
   renderNavigation();
-  if (state.session?.id === runState.sessionId) await loadMessages().catch(() => {});
+  if (state.session?.id === runState.sessionId) {
+    const settled = await loadMessages({ continued: true }).catch(() => true);
+    if (settled === false) void reloadUnsettledMessages(runState.sessionId);
+  }
   await loadSessions().catch(() => {});
   if (hasLaunchablePromptQueue()) void drainPromptQueue();
+}
+
+// reloadUnsettledMessages 補讀 Run 的結束紀錄。取消事件會立即送達，不等模型連線收尾，
+// 結束紀錄因此可能晚一點才寫入；少了它，畫面上就沒有「已取消」的說明。
+async function reloadUnsettledMessages(sessionID) {
+  for (const wait of [100, 300, 1000, 3000]) {
+    await delay(wait);
+    if (state.session?.id !== sessionID) return;
+    // 已經開始下一個 Run 時不會改動畫面，也不再補讀。
+    if (await loadMessages({ continued: true }).catch(() => true) !== false) return;
+  }
 }
 
 function syncSessionUI() {
@@ -3154,6 +3225,7 @@ function syncRunStateAliases() {
   state.pendingApproval = selected?.pendingApproval || null;
   state.pendingApprovalSessionId = selected?.pendingApproval ? selected.sessionId : "";
   state.liveMessage = selected?.liveMessage || null;
+  if (!state.liveMessage) releaseLiveMessageHeight();
   state.runDraft = selected?.runDraft || null;
   state.retryableRunId = selected ? "" : (retryable?.id || "");
   state.retryableSessionId = selected ? "" : (retryable ? state.session.id : "");
@@ -3810,30 +3882,54 @@ async function persistPlanOrderFromDOM() {
   }
 }
 
-async function loadMessages() {
+// settledConversation 回傳畫面上可以沿用的部分。節點、語言或檔案還原狀態有變時回傳 null，由呼叫端整份重建。
+function settledConversation(sessionID) {
+  const settled = state.loadedConversation;
+  if (!settled || settled.sessionID !== sessionID || settled.language !== window.NRInternI18n?.language) return null;
+  if (state.fileRestores.size > 0) return null;
+  return $("messages").children[settled.count - 1] === settled.node ? settled : null;
+}
+
+// loadMessages 依後端紀錄重建對話。紀錄只會往後增加，因此 Run 結束時（continued）只讀取並重建
+// 最後一個已結束 Run 之後的內容：較早的訊息不必重新解析與排版，使用者展開的段落與閱讀位置也得以保留。
+// 沒有讀到最後一個 Run 的結束紀錄時回傳 false。
+async function loadMessages({ continued = false } = {}) {
   if (!state.session) return;
   const selectedID = state.session.id;
+  const settled = continued ? settledConversation(selectedID) : null;
   const entries = [];
-  let afterSequence = 0;
+  let afterSequence = settled?.sequence || 0;
   while (true) {
-    const page = await request(`/api/v1/sessions/${encodeURIComponent(selectedID)}/entries?after_sequence=${afterSequence}&limit=1000`);
+    const page = await request(`/api/v1/sessions/${encodeURIComponent(selectedID)}/entries?view=conversation&after_sequence=${afterSequence}&limit=1000`);
     entries.push(...(page.items || []));
     const nextSequence = Number(page.next_after_sequence || afterSequence);
     if (!page.has_more || nextSequence <= afterSequence) break;
     afterSequence = nextSequence;
   }
   if (state.session?.id !== selectedID) return;
+  // 讀取期間已經開始下一個 Run：保留它的即時內容，等它結束時再一起重建。
+  if (continued && activeRunFor(selectedID)) return;
   const container = $("messages");
-  container.replaceChildren();
+  if (settled) {
+    // 等待期間畫面已被其他操作重建，或這一段撤回了先前的內容。
+    if (settledConversation(selectedID) !== settled || entries.some((entry) => entry.type === "messages_retracted")) return loadMessages();
+    while (container.lastElementChild !== settled.node) container.lastElementChild.remove();
+  } else {
+    container.replaceChildren();
+    state.producedFiles.clear();
+    state.fileRestores.clear();
+  }
+  state.loadedConversation = settled;
   state.contextUsage = null;
-  let visibleEntries = 0;
+  let visibleEntries = settled?.visibleEntries || 0;
   let activeOperationID = "";
+  let latestUsageMessage = settled?.latestUsageMessage || null;
   const operationStartedAt = new Map();
   const operationsWithOutputs = new Set();
-  state.producedFiles.clear();
   for (const entry of entries) {
     if (entry.type === "operation_started") {
       activeOperationID = String(entry.data?.operation_id || entry.data?.run_id || "");
+      state.producedFiles.delete(activeOperationID);
       operationStartedAt.set(activeOperationID, Date.parse(entry.created_at));
       continue;
     }
@@ -3844,15 +3940,8 @@ async function loadMessages() {
         const produced = producedPathsFrom(entry.message.metadata);
         if (rememberProducedFiles(activeOperationID, produced)) operationsWithOutputs.add(activeOperationID);
       }
-      if (entry.message.role === "assistant" && entry.message.usage) {
-        const identity = activeContextIdentity();
-        recordContextUsage(
-          entry.message.usage,
-          selectedID,
-          entry.message.provider_id || identity.providerID,
-          entry.message.model || identity.model,
-        );
-      }
+      // 用量只顯示最近一次；逐則更新會把同一個面板重畫「訊息數」次。
+      if (entry.message.role === "assistant" && hasContextUsage(entry.message.usage)) latestUsageMessage = entry.message;
       if (appendMessage(entry.message, { operationId: activeOperationID })) visibleEntries += 1;
       continue;
     }
@@ -3874,11 +3963,31 @@ async function loadMessages() {
         if (appendRunOutcome({
           id: operationID,
           status: entry.data.status,
-          error: entry.data.error,
+          error: { code: entry.data.error_code, message: entry.data.error },
           createdAt: entry.created_at,
         })) visibleEntries += 1;
       }
+      if (!activeOperationID && container.lastElementChild) {
+        state.loadedConversation = {
+          sessionID: selectedID,
+          language: window.NRInternI18n?.language,
+          sequence: Number(entry.sequence),
+          node: container.lastElementChild,
+          count: container.childElementCount,
+          visibleEntries,
+          latestUsageMessage,
+        };
+      }
     }
+  }
+  if (latestUsageMessage) {
+    const identity = activeContextIdentity();
+    recordContextUsage(
+      latestUsageMessage.usage,
+      selectedID,
+      latestUsageMessage.provider_id || identity.providerID,
+      latestUsageMessage.model || identity.model,
+    );
   }
   // 晶片要掛在該輪的回答底下，所以等訊息都建好之後再統一附上。
   for (const operationID of operationsWithOutputs) renderProducedFiles(operationID);
@@ -3887,7 +3996,8 @@ async function loadMessages() {
   renderContextUsage();
   syncReaskButton();
   renderMessageMilestones();
-  scrollMessages({ force: true });
+  scrollMessages({ force: !settled });
+  return !activeOperationID && state.loadedConversation !== settled;
 }
 
 // removeMessagesFrom 移除指定訊息與其後的所有節點，回傳移除的數量。
@@ -3931,6 +4041,31 @@ async function reaskMessage(message) {
   await loadMessages().catch(() => {});
   const input = String(message.content || "").trim() || "請檢視附件。";
   await enqueuePrompt(input, { attachmentIds });
+}
+
+// forkSession 把到這則回答為止的內容帶到新的對話，原本的對話不受影響。
+async function forkSession(messageID) {
+  const sessionID = state.session?.id;
+  if (!sessionID || !messageID || state.forkingSession) return;
+  if (selectedSessionIsRunning()) {
+    toast(translate("工作進行中，結束後才能建立對話分支。"));
+    return;
+  }
+  state.forkingSession = true;
+  try {
+    const session = await request(`/api/v1/sessions/${encodeURIComponent(sessionID)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ message_id: messageID }),
+    });
+    // 等待期間使用者可能已切換到其他對話；只更新清單，不把畫面拉走。
+    if (state.session?.id === sessionID) await selectSession(session);
+    await loadSessions();
+    toast(translate("已建立對話分支，原本的對話不受影響。"));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    state.forkingSession = false;
+  }
 }
 
 function splitTaggedThinkingContent(value) {
@@ -4095,6 +4230,13 @@ function appendMessage(message, options = {}) {
     const intermediateReasoning = joinReasoningParts(message.reasoning, message.content);
     if (!intermediateReasoning) return null;
     message = { ...message, content: "", reasoning: intermediateReasoning };
+    const previous = $("messages").lastElementChild;
+    if (canMergeReasoning(previous, options.operationId || "")) {
+      // 會併入前一則的步驟直接加上去；先建立節點只會多解析一次，隨即丟棄。
+      const addition = normalizeReasoningMarkdown(dedupeReasoningContent(intermediateReasoning)).trim();
+      if (addition) setMessageReasoning(previous, addition, true);
+      return previous;
+    }
   }
   const article = document.createElement("article");
   article.className = `message ${message.role}`;
@@ -4120,7 +4262,7 @@ function appendMessage(message, options = {}) {
     actions.append(reask);
     article.append(bubble, actions);
     // 新的提問出現就多一個段落刻度。
-    queueMicrotask(renderMessageMilestones);
+    queueMessageMilestones();
   } else if (message.role === "assistant") {
     const reasoning = createReasoningBlock(message.reasoning || "");
     if (internalAssistant) {
@@ -4162,7 +4304,10 @@ function messageFooterNode(article, createdAt) {
     void copyMessage(content ? stripWrappingCodeFence(richContentSource(content)) : "");
   });
   copy.classList.add("message-footer-copy");
-  footer.append(copy, messageTimestampNode(createdAt));
+  // 串流中的回答還沒有 ID，按下時才讀取；沒有 ID 的訊息（例如未產生回答的說明）由樣式隱藏這個按鈕。
+  const fork = iconButton(messageForkIcon(), translate("從這裡建立對話分支"), () => void forkSession(article.dataset.messageId));
+  fork.classList.add("message-footer-copy", "message-footer-fork");
+  footer.append(fork, copy, messageTimestampNode(createdAt));
   return footer;
 }
 
@@ -4322,6 +4467,65 @@ function renderProducedFiles(operationID) {
     item.append(icon, copy);
     list.append(item);
   }
+  const restore = document.createElement("button");
+  restore.type = "button";
+  restore.className = "ghost message-outputs-restore";
+  const label = () => {
+    const restored = state.fileRestores.has(operationID);
+    restore.textContent = translate(restored ? "取消還原" : "還原檔案");
+    restore.title = translate(restored ? "回到還原之前的內容" : "把檔案還原到這次執行之前");
+  };
+  label();
+  restore.addEventListener("click", async () => {
+    restore.disabled = true;
+    try {
+      await restoreRunFiles(operationID);
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      restore.disabled = false;
+      label();
+    }
+  });
+  list.append(restore);
+}
+
+// restoreRunFiles 先向後端取得會改動的檔案，經使用者確認後才還原。
+//
+// 還原的範圍是「這次執行之前」，之後各次執行改過的檔案也包含在內，因此必須逐一列出。
+// 工具寫入之後又被改過的檔案預設不動，要長按另一個按鈕才會一併還原。
+async function restoreRunFiles(operationID) {
+  const sessionID = state.session?.id;
+  if (!sessionID) return;
+  const undo = state.fileRestores.get(operationID) || "";
+  const endpoint = `/api/v1/sessions/${encodeURIComponent(sessionID)}/runs/${encodeURIComponent(undo || operationID)}/file-restore`;
+  const { files } = await request(endpoint);
+  const list = (title, values) => values.length === 0 ? "" : `\n\n${translate(title)}\n${values.join("\n")}`;
+  const describe = (file) => `• ${file.path}`;
+  const only = (fileState, action) => files.filter((file) => file.state === fileState && (!action || file.action === action)).map(describe);
+  const changed = only("changed");
+  if (only("ready").length + changed.length === 0) {
+    toast(translate(only("unavailable").length > 0 ? "這次執行的檔案無法還原：沒有保存原本的內容，或已不在目前的工作目錄" : "檔案已經是還原後的內容"));
+    return;
+  }
+  const choice = await confirmChoice(
+    translate(undo ? "要取消還原，回到還原之前的內容嗎？" : "要把檔案還原到這次執行之前嗎？")
+      + list("寫回先前的內容：", only("ready", "restore"))
+      + list("移除當時新建的檔案：", only("ready", "delete"))
+      + list("之後又被改過，預設不還原：", changed)
+      + list("沒有保存內容，無法還原：", only("unavailable"))
+      + `\n\n${translate("命令與 MCP 工具修改的檔案不在範圍內。目前的內容會先保存，還原後可以取消。")}`,
+    { forceLabel: changed.length > 0 ? translate("連同改過的檔案一起還原") : "" },
+  );
+  if (choice === "cancel" || state.session?.id !== sessionID) return;
+  const result = await request(endpoint, { method: "POST", body: JSON.stringify({ include_changed: choice === "force" }) });
+  const done = result.files.filter((file) => file.state === "done").length;
+  const failed = result.files.filter((file) => file.state === "failed").length;
+  if (done > 0) {
+    if (undo) state.fileRestores.delete(operationID);
+    else state.fileRestores.set(operationID, result.restore_id);
+  }
+  toast(`${translate("已還原的檔案")}：${done}${failed > 0 ? `　${translate("還原失敗")}：${failed}` : ""}`);
 }
 
 function outputIcon(path) {
@@ -4481,15 +4685,21 @@ function normalizeReasoningMarkdown(value) {
   return (value || "").replace(/\*{4}/g, "**\n\n**");
 }
 
+// canMergeReasoning 判斷處理過程能否併入前一則；前一則尚未標示 Run 時一併標上。
+function canMergeReasoning(previous, operationID) {
+  if (!previous?.classList.contains("reasoning-only")) return false;
+  const previousOperationID = previous.dataset.operationId || "";
+  if (operationID && previousOperationID && operationID !== previousOperationID) return false;
+  if (operationID && !previousOperationID) previous.dataset.operationId = operationID;
+  return true;
+}
+
 function mergeReasoningIntoPrevious(messageNode, operationID = "") {
   if (!messageNode) return messageNode;
   const block = messageNode.querySelector(":scope > .message-reasoning");
   const content = block?.querySelector(".reasoning-content");
   const previous = messageNode.previousElementSibling;
-  if (!block || !content || !previous?.classList.contains("reasoning-only")) return messageNode;
-  const previousOperationID = previous.dataset.operationId || "";
-  if (operationID && previousOperationID && operationID !== previousOperationID) return messageNode;
-  if (operationID && !previousOperationID) previous.dataset.operationId = operationID;
+  if (!block || !content || !canMergeReasoning(previous, operationID)) return messageNode;
   const addition = richContentSource(content).trim();
   if (addition) setMessageReasoning(previous, addition, true);
   block.remove();
@@ -4523,22 +4733,25 @@ function updateLiveReasoningDuration(operationID, now = Date.now()) {
 
 // assistantNodesForOperation 只取屬於這個 operation 的節點。
 //
-// 這兩個呼叫端一個在每秒的計時器上、一個在訊息完成時，原本都是掃過全部
-// assistant 節點再用 JS 過濾——長對話裡每秒要走訪上千個節點，卻只為了改其中一個。
+// 只看訊息這一層，不用選擇器搜尋，原因見 findMessage。
 function assistantNodesForOperation(operationID) {
   if (!operationID) return [];
-  return $("messages").querySelectorAll(`.message.assistant[data-operation-id="${CSS.escape(operationID)}"]`);
+  const nodes = [];
+  for (let node = $("messages").lastElementChild; node; node = node.previousElementSibling) {
+    if (node.getAttribute("data-operation-id") === operationID && node.matches(".message.assistant")) nodes.push(node);
+  }
+  return nodes.reverse();
 }
 
 // markLiveReasoning 把目前草稿的過程區塊標成「正在處理」，並記下這一段的開始時間；
-// startedAt 為 null 時清除標記，區塊回到「處理過程」。同一時間只會有一個正在處理的區塊。
+// startedAt 為 null 時清除標記，區塊回到「處理過程」。同一時間只會有一個正在處理的區塊，由 liveReasoningBlock 記住。
+let liveReasoningBlock = null;
 function markLiveReasoning(messageNode, startedAt) {
   const block = messageNode?.querySelector(":scope > .message-reasoning");
-  for (const other of $("messages").querySelectorAll(".message-reasoning[data-live-started-at]")) {
-    if (other !== block) clearLiveReasoningBlock(other);
-  }
+  if (liveReasoningBlock !== block) clearLiveReasoningBlock(liveReasoningBlock);
   if (!block) return;
   if (Number.isFinite(startedAt) && startedAt > 0) {
+    liveReasoningBlock = block;
     if (block.dataset.liveStartedAt !== String(startedAt)) {
       block.dataset.liveStartedAt = String(startedAt);
       updateReasoningSummary(block);
@@ -4549,6 +4762,7 @@ function markLiveReasoning(messageNode, startedAt) {
 }
 
 function clearLiveReasoningBlock(block) {
+  if (block === liveReasoningBlock) liveReasoningBlock = null;
   if (!block?.dataset.liveStartedAt) return;
   delete block.dataset.liveStartedAt;
   updateReasoningSummary(block);
@@ -4571,16 +4785,17 @@ function updateReasoningSummary(block, durationMilliseconds = null) {
       : storedDuration;
   if (Number.isFinite(duration) && duration >= 0) label += ` · ${formatProcessingDuration(duration)}`;
   const summaryLabel = summary.querySelector(".reasoning-summary-label") || summary;
-  summaryLabel.textContent = label;
+  setTextIfChanged(summaryLabel, label);
   const actionLabel = translate(block.open ? "收合處理過程" : "展開處理過程");
-  summary.title = actionLabel;
-  summary.setAttribute("aria-label", actionLabel);
+  setAttributeIfChanged(summary, "title", actionLabel);
+  setAttributeIfChanged(summary, "aria-label", actionLabel);
   const footerToggle = block.querySelector(".reasoning-footer-toggle");
   if (footerToggle) {
     const footerLabel = footerToggle.querySelector(".reasoning-footer-label");
-    if (footerLabel) footerLabel.textContent = translate("收合處理過程");
-    footerToggle.title = translate("收合處理過程");
-    footerToggle.setAttribute("aria-label", translate("收合處理過程"));
+    const collapseLabel = translate("收合處理過程");
+    if (footerLabel) setTextIfChanged(footerLabel, collapseLabel);
+    setAttributeIfChanged(footerToggle, "title", collapseLabel);
+    setAttributeIfChanged(footerToggle, "aria-label", collapseLabel);
   }
 }
 
@@ -4643,6 +4858,23 @@ function formatProcessingDuration(durationMilliseconds) {
   return `${minutes}${translate("分")}${String(seconds).padStart(2, "0")}${translate("秒")}`;
 }
 
+// Provider 原文多半是英文且不說明該怎麼辦；先給處理方式，再附上原始訊息。
+const runFailureHints = {
+  provider_auth_failed: "模型服務拒絕了金鑰或權限，請到 Provider 設定檢查後重試。",
+  provider_limit_reached: "模型服務的額度或流量已達上限，請稍後再試或改用其他模型。",
+  provider_request_rejected: "模型服務不接受這次請求，請檢查 Provider 端點與模型設定，或改用其他模型。",
+  provider_unavailable: "目前連不上模型服務或服務暫時中斷，請確認服務狀態後重試。",
+};
+
+function runFailureHint(error) {
+  return translate(runFailureHints[error?.code] || "");
+}
+
+function runFailureText(error) {
+  const hint = runFailureHint(error);
+  return [hint, error?.message || (hint ? "" : translate("執行失敗"))].filter(Boolean).join("\n\n");
+}
+
 function appendRunOutcome(outcome) {
   const outcomeID = `run-outcome-${outcome.id || "unknown"}`;
   if (findMessage(outcomeID)) return null;
@@ -4658,10 +4890,9 @@ function appendRunOutcome(outcome) {
     created_at: outcome.createdAt,
     variant: canceled ? "run-canceled" : "run-failed",
     content: canceled
-      ? (detail || "此 Run 已取消，未產生回答。")
-      : hasFiles && emptyAnswer ? "工具已產出檔案。模型未提供文字摘要。"
-      : hasFiles ? `工具已產出檔案，但 Run 執行失敗：${detail || "執行失敗"}`
-      : `此 Run 未產生回答：${detail || "執行失敗"}`,
+      ? (detail || translate("此 Run 已取消，未產生回答。"))
+      : hasFiles && emptyAnswer ? translate("工具已產出檔案。模型未提供文字摘要。")
+      : `${translate(hasFiles ? "工具已產出檔案，但 Run 執行失敗：" : "此 Run 未產生回答：")}${runFailureText(outcome.error)}`,
   }, { operationId: outcome.id });
   if (hasFiles) renderProducedFiles(outcome.id);
   return message;
@@ -4702,6 +4933,24 @@ function messageReaskIcon() {
   return svg;
 }
 
+// messageForkIcon 是一條線分成兩條。
+function messageForkIcon() {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.classList.add("message-action-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(namespace, "path");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", "M12 21v-7L5 7m7 7 7-7M5 12V7h5m4 0h5v5");
+  svg.append(path);
+  return svg;
+}
+
 async function copyText(value, successMessage) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
@@ -4731,8 +4980,23 @@ function setAgentProcessing(messageElement, active) {
   if (indicator) indicator.setAttribute("aria-hidden", active ? "false" : "true");
 }
 
+const writtenTexts = new WeakMap();
+
+// setTextIfChanged 只在文字不同時寫入。重寫相同文字也會換掉文字節點、重新排版，
+// 位在訊息區外的元素還會連帶重繪整個工作區；逐字輸出時每次更新都會經過這裡。
+// 比對的是上次寫入的原文，不是畫面上的文字：其他語言的介面會把它換成翻譯。
+function setTextIfChanged(element, text) {
+  if (writtenTexts.get(element) === text) return;
+  writtenTexts.set(element, text);
+  element.textContent = text;
+}
+
+function setAttributeIfChanged(element, name, value) {
+  if (element.getAttribute(name) !== value) element.setAttribute(name, value);
+}
+
 function showActivity(text) {
-  $("activityText").textContent = text;
+  setTextIfChanged($("activityText"), text || "");
   // 進度動畫在這一列，因此有動畫時整列就要顯示，即使還沒有任何狀態文字。
   const processing = runIsProcessing();
   $("activity").classList.toggle("processing", processing);
@@ -5530,6 +5794,181 @@ async function reconcileSavedRunInputs() {
   }
 }
 
+// MCP 提示範本：在空的輸入框輸入 / 時列出。取得的文字只放進輸入框，由使用者檢視、修改後自行送出。
+const promptMenuCacheMilliseconds = 30_000;
+const promptMenu = { prompts: [], matches: [], active: 0, loadedAt: 0, loading: null, dismissed: "", chosen: null };
+
+// promptMenuQuery 取出 / 後面的篩選文字；不是範本指令時回傳 null。中文輸入法常送出全形斜線。
+function promptMenuQuery() {
+  const match = /^[/／](\S*)$/u.exec($("prompt").value);
+  return match ? match[1].toLocaleLowerCase() : null;
+}
+
+function promptMenuOpen() {
+  return !$("promptMenu").classList.contains("hidden");
+}
+
+function closePromptMenu() {
+  if (!promptMenuOpen()) return;
+  $("promptMenu").classList.add("hidden");
+  $("promptMenu").replaceChildren();
+  $("prompt").removeAttribute("aria-activedescendant");
+}
+
+async function loadMCPPrompts() {
+  if (Date.now() - promptMenu.loadedAt < promptMenuCacheMilliseconds) return;
+  promptMenu.loading ||= request("/api/v1/mcp/prompts", { reconnects: 0 })
+    .then((prompts) => {
+      promptMenu.prompts = Array.isArray(prompts) ? prompts : [];
+      promptMenu.loadedAt = Date.now();
+    })
+    .catch(() => { promptMenu.prompts = []; })
+    .finally(() => { promptMenu.loading = null; });
+  await promptMenu.loading;
+}
+
+async function updatePromptMenu() {
+  if (promptMenuQuery() === null) {
+    promptMenu.dismissed = "";
+    closePromptMenu();
+    return;
+  }
+  await loadMCPPrompts();
+  // 等待期間可能已改寫內容、離開輸入框或按下 Escape。
+  const query = promptMenuQuery();
+  if (query === null || document.activeElement !== $("prompt") || promptMenu.dismissed === $("prompt").value) {
+    closePromptMenu();
+    return;
+  }
+  promptMenu.dismissed = "";
+  promptMenu.matches = promptMenu.prompts.filter((prompt) =>
+    [prompt.name, prompt.title, prompt.server_name].some((value) => String(value || "").toLocaleLowerCase().includes(query)));
+  promptMenu.active = 0;
+  if (promptMenu.matches.length === 0) {
+    closePromptMenu();
+    return;
+  }
+  const options = promptMenu.matches.map((prompt, index) => {
+    const option = document.createElement("div");
+    option.id = `promptMenuOption${index}`;
+    option.className = "prompt-menu-option";
+    option.setAttribute("role", "option");
+    option.dataset.index = String(index);
+    option.dataset.i18nIgnore = "";
+    const title = document.createElement("strong");
+    title.textContent = prompt.title || prompt.name;
+    const server = document.createElement("small");
+    server.className = "prompt-menu-server";
+    server.textContent = prompt.server_name;
+    option.append(title, server);
+    if (prompt.description) {
+      const description = document.createElement("small");
+      description.className = "prompt-menu-description";
+      description.textContent = prompt.description;
+      option.append(description);
+    }
+    return option;
+  });
+  $("promptMenu").replaceChildren(...options);
+  $("promptMenu").classList.remove("hidden");
+  setActivePrompt(0);
+}
+
+function setActivePrompt(index) {
+  const options = $("promptMenu").children;
+  promptMenu.active = (index + options.length) % options.length;
+  for (const [position, option] of [...options].entries()) {
+    option.setAttribute("aria-selected", String(position === promptMenu.active));
+  }
+  const active = options[promptMenu.active];
+  $("prompt").setAttribute("aria-activedescendant", active.id);
+  active.scrollIntoView({ block: "nearest" });
+}
+
+// handlePromptMenuKey 回傳 true 代表按鍵已由選單處理。
+function handlePromptMenuKey(event) {
+  if (!promptMenuOpen()) return false;
+  if (event.key === "ArrowDown") setActivePrompt(promptMenu.active + 1);
+  else if (event.key === "ArrowUp") setActivePrompt(promptMenu.active - 1);
+  else if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) void chooseMCPPrompt(promptMenu.matches[promptMenu.active]);
+  else if (event.key === "Escape") {
+    promptMenu.dismissed = $("prompt").value;
+    closePromptMenu();
+  } else return false;
+  event.preventDefault();
+  return true;
+}
+
+async function chooseMCPPrompt(prompt) {
+  closePromptMenu();
+  if (!prompt) return;
+  const target = { prompt, sessionID: state.session?.id };
+  if (!prompt.arguments?.length) {
+    await insertMCPPrompt(target, {}).catch((error) => toast(error.message));
+    return;
+  }
+  promptMenu.chosen = target;
+  $("mcpPromptTitle").textContent = prompt.title || prompt.name;
+  $("mcpPromptDescription").textContent = prompt.description || "";
+  $("mcpPromptDescription").classList.toggle("hidden", !prompt.description);
+  $("mcpPromptError").textContent = "";
+  $("mcpPromptFields").replaceChildren(...prompt.arguments.map((argument, index) => {
+    const label = document.createElement("label");
+    const name = document.createElement("span");
+    name.dataset.i18nIgnore = "";
+    name.textContent = argument.title || argument.name;
+    const input = document.createElement("textarea");
+    input.rows = 1;
+    input.name = argument.name;
+    input.required = argument.required === true;
+    input.autofocus = index === 0;
+    if (!input.required) input.placeholder = translate("選填");
+    label.append(name, input);
+    if (argument.description) {
+      const description = document.createElement("small");
+      description.id = `mcpPromptArgument${index}`;
+      description.dataset.i18nIgnore = "";
+      description.textContent = argument.description;
+      input.setAttribute("aria-describedby", description.id);
+      label.append(description);
+    }
+    return label;
+  }));
+  $("mcpPromptDialog").showModal();
+}
+
+async function submitMCPPrompt(event) {
+  event.preventDefault();
+  const target = promptMenu.chosen;
+  if (!target || $("insertMCPPrompt").disabled) return;
+  // 沒有填寫的選填參數不送出，讓 Server 使用自己的預設值。
+  const values = Object.fromEntries([...$("mcpPromptFields").querySelectorAll("textarea")]
+    .filter((input) => input.value.trim()).map((input) => [input.name, input.value]));
+  $("mcpPromptError").textContent = "";
+  $("insertMCPPrompt").disabled = true;
+  try {
+    await insertMCPPrompt(target, values, () => $("mcpPromptDialog").open && promptMenu.chosen === target && $("mcpPromptDialog").close());
+  } catch (error) {
+    $("mcpPromptError").textContent = error.message;
+  } finally {
+    $("insertMCPPrompt").disabled = false;
+  }
+}
+
+async function insertMCPPrompt({ prompt, sessionID }, values, beforeInsert = () => true) {
+  const result = await request(`/api/v1/mcp/${encodeURIComponent(prompt.server_id)}/prompts/get`, {
+    method: "POST", reconnects: 0, body: JSON.stringify({ name: prompt.name, arguments: values }),
+  });
+  // 取得內容期間可能已取消或切換對話，這時不可改動輸入框。
+  if (beforeInsert() === false || state.session?.id !== sessionID) return;
+  const input = $("prompt");
+  const draft = promptMenuQuery() === null ? input.value.trimEnd() : "";
+  input.value = draft ? `${draft}\n\n${result.text}` : result.text;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  input.scrollTop = input.scrollHeight;
+}
+
 async function sendPrompt(event) {
   event.preventDefault();
   let input = normalizeFullwidthASCII($("prompt").value).trim();
@@ -5807,7 +6246,7 @@ function handleTerminalRun(run, sessionID) {
       appendRunOutcome({ id: run.id, status: run.status, error: run.error });
       scrollMessages();
     }
-    toast(run.error?.message || `Run ${run.status}`);
+    toast(runFailureHint(run.error) || run.error?.message || `Run ${run.status}`);
   }
   syncRunStateAliases();
 }
@@ -5908,6 +6347,8 @@ async function handleEvent(event, sessionID) {
     // 將先前已串流到主回答的文字即時移入處理過程，不等工具執行結束。
     const draft = ensureRunDraft(sessionID, operationID, payload.message_id);
     if (!draft) return;
+    // 參數可能分成上百個片段；畫面不顯示參數，沒有新的文字就不必再整理與重畫。
+    if (draft.internal && draft.processing && !draft.content) return;
     draft.reasoning = joinReasoningParts(draft.reasoning, draft.content);
     draft.content = "";
     draft.internal = true;
@@ -5985,7 +6426,7 @@ async function handleEvent(event, sessionID) {
   } else if (event.type === "tool.execution.update") {
     // 只把「還在等什麼」放到狀態列；工具自己的進度內容不展開成段落。
     const phase = payload.update?.details?.phase;
-    if (phase === "mcp_waiting" || phase === "waiting_approval") {
+    if (phase === "mcp_waiting" || phase === "waiting_approval" || phase === "subtask") {
       setRunActivity(String(payload.update?.content || "").trim(), sessionID);
     }
     if (phase === "user_question") {
@@ -6081,7 +6522,7 @@ async function handleEvent(event, sessionID) {
       });
       scrollMessages();
     }
-    toast(payload.error?.message || event.type);
+    toast(runFailureHint(payload.error) || payload.error?.message || event.type);
   }
   syncRunStateAliases();
 }
@@ -6242,18 +6683,47 @@ async function resumeCurrentRun() {
   } catch (error) { toast(error.message); }
 }
 
-// findMessage 用屬性選擇器直接命中，不展開整份訊息清單。
+// findMessage 由新到舊只看訊息這一層；訊息一定是 #messages 的直接子節點。
 //
-// 原本是把所有 .message 節點收成陣列再線性比對。它同時在 SSE 熱路徑與
-// syncMilestoneActive 的每個捲動 frame 上（每個里程碑各呼叫一次），
-// 於是捲動成本是「提問數 × 訊息數」——對話越長越卡，而且是平方成長。
+// 不用屬性選擇器搜尋：WebKit 會走訪每一則訊息內部的所有節點，而執行中每次更新都會呼叫，
+// 對話越長越慢。執行中要找的通常是最後一則，由後往前很快就能找到。
 function findMessage(id) {
   if (!id) return null;
-  return $("messages").querySelector(`.message[data-message-id="${CSS.escape(id)}"]`);
+  for (let node = $("messages").lastElementChild; node; node = node.previousElementSibling) {
+    if (node.getAttribute("data-message-id") === id && node.classList.contains("message")) return node;
+  }
+  return null;
+}
+
+// messagesBottom 是捲到最新內容時的位置，不含執行中回覆預留的空白。
+function messagesBottom(container) {
+  const slack = liveReserve.message?.isConnected ? liveReserve.slack : 0;
+  return Math.max(0, container.scrollHeight - container.clientHeight - slack);
 }
 
 function messageDistanceFromBottom(container = $("messages")) {
-  return Math.max(0, container.scrollHeight - container.clientHeight - container.scrollTop);
+  return Math.max(0, messagesBottom(container) - container.scrollTop);
+}
+
+// reserveLiveMessageHeight 讓執行中的最後一則回覆每次多留一段高度，寫滿才再增加。
+//
+// 訊息區的捲動高度只要改變，WebKit 就會重繪整個可見範圍；逐字輸出時每次更新都會發生。
+// 預留的空白固定小於一個級距，捲到底與「是否在底部」的判斷都會扣除它，執行結束或後面接了別的訊息時收回。
+function reserveLiveMessageHeight(container) {
+  const message = state.liveMessage && state.liveMessage === container.lastElementChild ? state.liveMessage : null;
+  if (liveReserve.message !== message) releaseLiveMessageHeight();
+  if (!message) return;
+  let last = message.lastElementChild;
+  while (last && last.offsetHeight === 0) last = last.previousElementSibling;
+  const height = last ? Math.ceil(last.getBoundingClientRect().bottom - message.getBoundingClientRect().top) : 0;
+  const reserved = Math.ceil(height / liveMessageHeightStep) * liveMessageHeightStep;
+  if (message.style.minHeight !== `${reserved}px`) message.style.minHeight = `${reserved}px`;
+  liveReserve = { message, slack: reserved - height };
+}
+
+function releaseLiveMessageHeight() {
+  if (liveReserve.message) liveReserve.message.style.minHeight = "";
+  liveReserve = { message: null, slack: 0 };
 }
 
 function messageAutoScrollThreshold(container = $("messages")) {
@@ -6265,12 +6735,21 @@ function updateMessageAutoScroll() {
   state.messageAutoScroll = messageDistanceFromBottom(container) <= messageAutoScrollThreshold(container);
 }
 
+// 這個容器不可設定 scroll-behavior: smooth：平滑捲動途中的 scroll 事件會被當成使用者向上捲動，
+// 而逐次切換行內樣式會讓每一次更新都多算兩次樣式。
 function moveMessagesToBottom(container) {
-  // 避免 CSS smooth scrolling 產生的中途 scroll 事件被誤判為使用者向上捲動。
-  const previousBehavior = container.style.scrollBehavior;
-  container.style.scrollBehavior = "auto";
-  container.scrollTop = container.scrollHeight;
-  container.style.scrollBehavior = previousBehavior;
+  container.scrollTop = messagesBottom(container);
+}
+
+// queueMessageMilestones 把同一批加入的提問合併成一次重建。
+// 載入長對話時每則提問都各自排程，會把整條軌重建「提問數」次。
+let milestonesQueued = false;
+function queueMessageMilestones() {
+  if (milestonesQueued) return;
+  milestonesQueued = true;
+  queueMicrotask(() => {
+    if (milestonesQueued) renderMessageMilestones();
+  });
 }
 
 // renderMessageMilestones 依提問建立左側的段落刻度。
@@ -6278,6 +6757,7 @@ function moveMessagesToBottom(container) {
 // 長對話捲起來很慢，而使用者要找的通常是「我上一次問什麼」。一則提問一個刻度，
 // 滑過看內容、點下跳過去；只有一則提問時整條軌隱藏，因為沒有東西可跳。
 function renderMessageMilestones() {
+  milestonesQueued = false;
   const rail = $("messageMilestones");
   if (!rail) return;
   const questions = [...document.querySelectorAll("#messages .message.user")];
@@ -6353,17 +6833,25 @@ function syncMilestoneActive() {
   if (!container || ticks.length === 0) return;
   const bounds = container.getBoundingClientRect();
   const threshold = bounds.top + Math.min(bounds.height * 0.6, 360);
-  let activeIndex = 0;
   // 訊息節點在 renderMessageMilestones 時就掛在 tick 上，這裡不再重新查找。
-  // 每個 frame 仍要讀 rect（位置會隨捲動改變），但已經是每個里程碑一次，
-  // 而不是每個里程碑掃一遍整份訊息清單。
-  ticks.forEach((tick, index) => {
-    const target = tick.milestoneTarget;
-    if (target && target.isConnected && target.getBoundingClientRect().top <= threshold) activeIndex = index;
-  });
+  // 提問由上而下排列，位置只會遞增，用二分搜尋找出判定線以上的最後一則；
+  // 每個 frame 只需讀取少數幾個 rect，不必把每一則都量一次。
+  let activeIndex = 0;
+  let low = 0;
+  let high = ticks.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const target = ticks[middle].milestoneTarget;
+    if (target?.isConnected && target.getBoundingClientRect().top <= threshold) {
+      activeIndex = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
   // 兩端各自對稱：捲到底就是最後一段，捲到頂就是第一段。
   // 短對話時多個提問會同時落在判定線以上，沒有這兩條規則，兩端都會標錯。
-  if (container.scrollHeight - container.scrollTop - container.clientHeight <= 8) {
+  if (messageDistanceFromBottom(container) <= 8) {
     activeIndex = ticks.length - 1;
   } else if (container.scrollTop <= 8) {
     activeIndex = 0;
@@ -6371,40 +6859,29 @@ function syncMilestoneActive() {
   ticks.forEach((tick, index) => tick.classList.toggle("active", index === activeIndex));
 }
 
-// scrollMessagesTo 捲到指定位置。
-//
-// 這個容器的 CSS 是 scroll-behavior: smooth，而部分引擎會忽略 scrollTo 的 behavior
-// 選項、只認 CSS，導致程式化捲動完全不動（既有的 moveMessagesToBottom 也是為此
-// 暫時改成 auto）。跳段落要求「按了就到」，因此沿用同一招。
 // scrollMessageIntoView 把指定訊息捲到對話區頂端。
 //
-// 不能用 offsetTop：訊息的 offsetParent 是 .workspace（有 position: relative），
-// 不是捲動容器，算出來會固定差一個標題列的高度。用 bounding rect 的相對位置才準。
+// 不能用 offsetTop：訊息的 offsetParent 是哪一層取決於樣式與引擎，
+// 不一定是捲動容器，算出來可能差一個標題列的高度。用 bounding rect 的相對位置才準。
 function scrollMessageIntoView(element) {
   const container = $("messages");
   if (!container || !element) return;
   const offset = element.getBoundingClientRect().top - container.getBoundingClientRect().top;
-  scrollMessagesTo(container.scrollTop + offset - 24);
-}
-
-function scrollMessagesTo(top) {
-  const container = $("messages");
-  if (!container) return;
-  const previousBehavior = container.style.scrollBehavior;
-  container.style.scrollBehavior = "auto";
-  container.scrollTop = Math.max(0, top);
-  container.style.scrollBehavior = previousBehavior;
+  container.scrollTop = Math.max(0, container.scrollTop + offset - 24);
 }
 
 function scrollMessages({ force = false } = {}) {
   const container = $("messages");
-  if (force) state.messageAutoScroll = true;
-  if (!state.messageAutoScroll) return;
-  moveMessagesToBottom(container);
+  // 串流更新只在下一個 animation frame 捲動一次：Markdown 到那時才完成版面更新，
+  // 提前捲動只會多算一次版面。
+  if (force) {
+    state.messageAutoScroll = true;
+    moveMessagesToBottom(container);
+  }
   if (messageScrollFrame) return;
-  // Markdown 會在下一個 animation frame 才完成版面更新；更新後再校正一次底部。
   messageScrollFrame = requestAnimationFrame(() => {
     messageScrollFrame = 0;
+    reserveLiveMessageHeight(container);
     if (state.messageAutoScroll) moveMessagesToBottom(container);
   });
 }
@@ -6609,7 +7086,9 @@ function openSessionDialog(projectID = state.session?.project_id || "") {
 
 async function createSession(event) {
   event.preventDefault();
-  if (!state.agent || !state.workspace) return;
+  if (!state.agent || !state.workspace || state.creatingSession) return;
+  state.creatingSession = true;
+  $("createSession").disabled = true;
   const memoryScope = $("newMemoryScope").value.trim();
   const input = {
     title: $("newTitle").value.trim() || defaultSessionTitle(),
@@ -6628,10 +7107,13 @@ async function createSession(event) {
     });
     $("sessionDialog").close();
     $("sessionForm").reset();
-    await loadSessions();
     await selectSession(session);
+    await loadSessions();
   } catch (error) {
     toast(error.message);
+  } finally {
+    state.creatingSession = false;
+    $("createSession").disabled = false;
   }
 }
 
@@ -7538,7 +8020,7 @@ function appendSummary(container, term, description) {
   container.append(dt, dd);
 }
 
-async function loadNotifications() {
+async function loadNotifications({ background = false } = {}) {
   if (!notificationCenterEnabled()) {
     state.notifications = [];
     renderNotifications();
@@ -7546,7 +8028,7 @@ async function loadNotifications() {
   }
   try {
     state.notifications = await request("/api/v1/notifications?limit=80");
-    renderNotifications();
+    renderNotifications({ background });
   } catch (_) {
     // 通知中心不可用不應阻斷主要對話介面。
   }
@@ -7565,7 +8047,10 @@ function toggleNotificationPopover() {
   if (!open) void loadNotifications();
 }
 
-function renderNotifications() {
+function renderNotifications({ background = false } = {}) {
+  const key = renderedListKey(state.notifications);
+  if (background && key === state.renderedNotifications) return;
+  state.renderedNotifications = key;
   const values = notificationCenterEnabled() && Array.isArray(state.notifications) ? state.notifications : [];
   const unread = values.filter((item) => !item.read).length;
   const badge = $("notificationBadge");
@@ -7805,11 +8290,17 @@ function renderAboutVersionInfo() {
   if (!summary) return;
   const update = state.updateStatus || {};
   const backend = state.backendStatus || {};
+  const rows = [
+    ["目前版本", update.current_version || backend.version || state.agent?.version || "—"],
+    ["後端 API", backend.api_version || "—"],
+    ["事件格式", backend.event_schema_version || "—"],
+    ["通知中心", notificationCenterEnabled() ? "已啟用" : "已關閉"],
+  ];
+  const key = JSON.stringify(rows);
+  if (key === state.renderedAboutVersion) return;
+  state.renderedAboutVersion = key;
   summary.replaceChildren();
-  appendSummary(summary, "目前版本", update.current_version || backend.version || state.agent?.version || "—");
-  appendSummary(summary, "後端 API", backend.api_version || "—");
-  appendSummary(summary, "事件格式", backend.event_schema_version || "—");
-  appendSummary(summary, "通知中心", notificationCenterEnabled() ? "已啟用" : "已關閉");
+  for (const [label, value] of rows) appendSummary(summary, label, value);
 }
 
 async function checkForUpdates() {
@@ -7995,6 +8486,10 @@ function renderProviderSettings() {
   $("providerSettingDisableStreaming").checked = Boolean(settings.disable_streaming);
   $("providerSettingStreamUsage").checked = Boolean(settings.stream_include_usage);
   $("providerSettingOmitToolChoice").checked = Boolean(settings.omit_tool_choice);
+  $("providerSettingDeferToolLoading").checked = Boolean(settings.defer_tool_loading);
+  $("providerSettingFastMode").checked = Boolean(settings.fast_mode);
+  $("providerSettingMessageThreads").checked = Boolean(settings.message_threads);
+  $("providerSettingWebSearch").checked = Boolean(settings.web_search);
   $("providerSettingTimeout").value = settings.timeout_seconds || 1800;
   $("providerSettingConnectTimeout").value = settings.connect_timeout_seconds || 20;
   $("providerSettingHeaderTimeout").value = settings.response_header_timeout_seconds || 120;
@@ -8038,6 +8533,22 @@ async function renderProviderLimitsHint(providerID, model) {
 	}
 }
 
+// 快速模式只對官方端點生效；其他網址不顯示，避免誤以為已經加速。
+function providerOffersFastMode() {
+  const hosts = { "claude-platform": "api.anthropic.com", "openai-compatible": "api.openai.com" };
+  const host = hosts[$("providerSettingType").value];
+  try {
+    return Boolean(host) && new URL($("providerSettingBaseURL").value.trim()).hostname === host;
+  } catch {
+    return false;
+  }
+}
+
+// 訊息執行緒與網路搜尋由 Anthropic 執行，只在 Claude 官方網址提供。
+function providerIsOfficialClaude() {
+  return $("providerSettingType").value === "claude-platform" && providerOffersFastMode();
+}
+
 function renderProviderResponseFields() {
   const isClaude = $("providerSettingType").value === "claude-platform";
   $("providerSettingUseResponses").disabled = isClaude;
@@ -8046,6 +8557,14 @@ function renderProviderResponseFields() {
   const responses = isCodex || $("providerSettingUseResponses").checked;
   for (const id of ["providerSettingInstructionRoleField", "providerSettingDisableStreamingField", "providerSettingStreamUsageField", "providerSettingOmitToolChoiceField"]) {
     $(id).classList.toggle("hidden", responses || (isClaude && id !== "providerSettingDisableStreamingField"));
+  }
+  $("providerSettingDeferToolLoadingField").classList.toggle("hidden", !isClaude);
+  const offersFastMode = providerOffersFastMode();
+  $("providerSettingFastModeField").classList.toggle("hidden", !offersFastMode);
+  $("providerSettingFastModeHint").classList.toggle("hidden", !offersFastMode);
+  for (const name of ["MessageThreads", "WebSearch"]) {
+    $(`providerSetting${name}Field`).classList.toggle("hidden", !providerIsOfficialClaude());
+    $(`providerSetting${name}Hint`).classList.toggle("hidden", !providerIsOfficialClaude());
   }
   $("providerSettingResponsesHint").classList.toggle("hidden", !responses || isCodex);
   $("providerSettingClaudeHint").classList.toggle("hidden", !isClaude);
@@ -8202,6 +8721,10 @@ function providerSettingFormValue() {
       disable_streaming: $("providerSettingDisableStreaming").checked,
       stream_include_usage: $("providerSettingStreamUsage").checked,
       omit_tool_choice: $("providerSettingOmitToolChoice").checked,
+      defer_tool_loading: $("providerSettingType").value === "claude-platform" && $("providerSettingDeferToolLoading").checked,
+      fast_mode: providerOffersFastMode() && $("providerSettingFastMode").checked,
+      message_threads: providerIsOfficialClaude() && $("providerSettingMessageThreads").checked,
+      web_search: providerIsOfficialClaude() && $("providerSettingWebSearch").checked,
     };
     const apiKey = $("providerSettingAPIKey").value.trim();
     if (apiKey) provider.openai_compatible.api_key = apiKey;
@@ -9899,19 +10422,22 @@ async function deleteMCPSetting() {
   }
 }
 
-async function loadReverseProxyStatus({ hydrate = false, silent = false } = {}) {
+async function loadReverseProxyStatus({ hydrate = false, silent = false, background = false } = {}) {
   if (state.reverseProxyLoading) return state.reverseProxy;
   state.reverseProxyLoading = true;
+  const previous = JSON.stringify(state.reverseProxy);
+  let unchanged = false;
   try {
     state.reverseProxy = await request("/api/v1/admin/reverse-proxy", { reconnects: silent ? 0 : 3 });
-    renderReverseProxyStatus({ hydrate });
+    unchanged = background && JSON.stringify(state.reverseProxy) === previous;
+    if (!unchanged) renderReverseProxyStatus({ hydrate });
     return state.reverseProxy;
   } catch (error) {
     if (!silent) toast(error.message);
     return null;
   } finally {
     state.reverseProxyLoading = false;
-    if (state.reverseProxy) renderReverseProxyStatus();
+    if (state.reverseProxy && !unchanged) renderReverseProxyStatus();
   }
 }
 
@@ -10047,9 +10573,10 @@ function refreshReverseProxyControls() {
 }
 
 function refreshReverseProxyInBackground() {
+  if (document.hidden) return;
   const panelOpen = !$("managementPanel").classList.contains("hidden")
     && !$("reverseProxyPanel").classList.contains("hidden");
-  if (panelOpen || state.reverseProxy?.running) void loadReverseProxyStatus({ silent: true });
+  if (panelOpen || state.reverseProxy?.running) void loadReverseProxyStatus({ silent: true, background: true });
 }
 
 async function loadTools() {
@@ -10198,6 +10725,11 @@ bindSettingSwitch("settingNotificationsEnabled", "serviceSettingsState", (checke
 bindSettingSwitch("settingExtendedTools", "toolSettingsState", (checked) => ({ extended_tools: checked }));
 bindSettingSwitch("settingInstructionToolCalls", "toolSettingsState", (checked) => ({ tool_call_mode: checked ? "instruction" : "native" }));
 bindSettingSwitch("settingToolRetrieval", "toolSettingsState", (checked) => ({ tool_retrieval: checked }));
+bindSettingSwitch("settingProjectDocuments", "toolSettingsState", (checked) => ({ project_documents: checked }));
+bindSettingSwitch("settingImageInput", "toolSettingsState", (checked) => ({ image_input: checked }));
+bindSettingSwitch("settingPDFInput", "toolSettingsState", (checked) => ({ pdf_input: checked }));
+bindSettingSwitch("settingFileHistory", "toolSettingsState", (checked) => ({ file_history: checked }));
+bindSettingSwitch("settingSubtasks", "toolSettingsState", (checked) => ({ subtasks: checked }));
 bindSettingSwitch("settingHTTPFetchEnabled", "toolSettingsState", (checked) => ({ http_fetch_enabled: checked }));
 bindSettingSwitch("settingHTTPFetchPrivateNetworks", "toolSettingsState", (checked) => ({ http_fetch_allow_private_networks: checked }));
 bindSettingSwitch("settingMemorySpace", "experimentalSettingsState", (checked) => ({ memory_space: checked }));
@@ -10503,6 +11035,7 @@ $("prompt").addEventListener("keydown", (event) => {
     promptComposition.enterObserved = true;
     return;
   }
+  if (!composing && !(enterKey && promptComposition.suppressNextEnter) && handlePromptMenuKey(event)) return;
   if (!enterKey) {
     promptComposition.suppressNextEnter = false;
     return;
@@ -10516,6 +11049,16 @@ $("prompt").addEventListener("keydown", (event) => {
   event.preventDefault();
   $("composer").requestSubmit();
 });
+$("prompt").addEventListener("input", () => void updatePromptMenu());
+$("prompt").addEventListener("blur", closePromptMenu);
+// 按下選項時焦點留在輸入框，否則 blur 會先關閉選單。
+$("promptMenu").addEventListener("pointerdown", (event) => event.preventDefault());
+$("promptMenu").addEventListener("click", (event) => {
+  const option = event.target.closest("[role=option]");
+  if (option) void chooseMCPPrompt(promptMenu.matches[Number(option.dataset.index)]);
+});
+$("mcpPromptForm").addEventListener("submit", submitMCPPrompt);
+$("cancelMCPPrompt").addEventListener("click", () => $("mcpPromptDialog").close());
 $("retryRun").addEventListener("click", retryCurrentRun);
 $("approveTool").addEventListener("click", () => decideApproval("approve"));
 $("denyTool").addEventListener("click", () => decideApproval("deny"));
@@ -10751,6 +11294,7 @@ $("openReverseProxyURL").addEventListener("click", () => {
   if (target) void openResource({ kind: "url", target }, "open");
 });
 $("providerSettingUseResponses").addEventListener("change", renderProviderResponseFields);
+$("providerSettingBaseURL").addEventListener("input", renderProviderResponseFields);
 $("providerSettingType").addEventListener("change", (event) => {
   const isClaude = event.target.value === "claude-platform";
   const isCodex = event.target.value === "openai-codex-responses";
@@ -10796,6 +11340,10 @@ $("providerSettingType").addEventListener("change", (event) => {
   $("providerSettingDisableStreaming").checked = Boolean(settings.disable_streaming);
   $("providerSettingStreamUsage").checked = settings.stream_include_usage !== false;
   $("providerSettingOmitToolChoice").checked = Boolean(settings.omit_tool_choice);
+  $("providerSettingDeferToolLoading").checked = Boolean(settings.defer_tool_loading);
+  $("providerSettingFastMode").checked = Boolean(settings.fast_mode);
+  $("providerSettingMessageThreads").checked = Boolean(settings.message_threads);
+  $("providerSettingWebSearch").checked = Boolean(settings.web_search);
   $("providerSettingMaxAttempts").value = settings.max_attempts;
   $("providerSettingTimeout").value = settings.timeout_seconds;
   $("providerSettingConnectTimeout").value = settings.connect_timeout_seconds;
@@ -10874,10 +11422,12 @@ document.addEventListener("keydown", (event) => {
   closeScreenCaptureMenu();
   closeImageEditorColorPalette();
 });
-document.addEventListener("scroll", () => {
+document.addEventListener("scroll", (event) => {
+  closeResourceContextMenu();
+  // 訊息區會隨回覆自動捲動；側邊欄與標題列的選單不在其中、位置不變，關掉會讓使用者在執行中無法切換模型。
+  if (event.target === $("messages")) return;
   closeProjectContextMenu();
   closeSessionContextMenu();
-  closeResourceContextMenu();
   closeModelPopover();
 }, true);
 window.addEventListener("resize", () => {
@@ -10895,6 +11445,7 @@ window.addEventListener("blur", () => {
   closeModelPopover();
 });
 window.addEventListener("nr-intern-language-change", () => {
+  syncLocalizedDefaultServiceName();
   refreshOpenProviderUsage();
   renderContextUsage();
   renderSessionUsage();
@@ -10909,17 +11460,31 @@ window.addEventListener("nr-intern-language-change", () => {
   }
 });
 
-setInterval(() => {
-  if (state.backendHealthy && state.workspace && !$("scheduleDialog").open) void loadSchedules();
-}, scheduleRefreshIntervalMilliseconds);
-setInterval(() => {
-  if (state.backendHealthy && notificationCenterEnabled()) void loadNotifications();
-}, 30_000);
+// 視窗隱藏時沒有人看得到側邊欄，不必定時抓取；恢復顯示時立即補上。
+function refreshSidebarInBackground() {
+  if (document.hidden || !state.backendHealthy) return;
+  if (state.workspace && !$("scheduleDialog").open) void loadSchedules({ background: true });
+  if (notificationCenterEnabled()) void loadNotifications({ background: true });
+}
+setInterval(refreshSidebarInBackground, scheduleRefreshIntervalMilliseconds);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  refreshSidebarInBackground();
+  void refreshBackend();
+});
+
+async function startConsole() {
+  await window.NRInternI18n?.ready;
+  renderSchedules();
+  notifyNativeStartupReady();
+  await initializeApplication();
+}
+
+// 數學式在引擎載入後才排版，內容高度會改變；原本停在最新內容時繼續停在那裡。
+window.addEventListener("nr-intern-math-rendered", () => scrollMessages());
 
 installDialogDragGuards();
-renderSchedules();
-notifyNativeStartupReady();
-void initializeApplication();
+void startConsole();
 setInterval(updateLiveReasoningDurations, 1000);
 setInterval(refreshOpenProviderUsage, providerUsageUIRefreshIntervalMilliseconds);
 setInterval(refreshReverseProxyInBackground, reverseProxyRefreshIntervalMilliseconds);

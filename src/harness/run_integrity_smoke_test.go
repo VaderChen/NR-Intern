@@ -211,7 +211,7 @@ func TestRecoveryRejectsInvalidPagesSmoke(t *testing.T) {
 				cancel()
 			}
 			guard := newToolLoopGuard(nil)
-			err := guard.restoreUncertain(ctx, store, testSession().ID)
+			err := (&Runner{Sessions: store}).restoreUncertain(ctx, guard, testSession().ID)
 			if scenario == "canceled" {
 				if !errors.Is(err, context.Canceled) || calls != 0 {
 					t.Fatalf("取消後仍掃描：calls=%d err=%v", calls, err)
@@ -304,7 +304,7 @@ func TestRecoveryCannotEraseUnknownWithLateDuplicateResultSmoke(t *testing.T) {
 		appendTestMessage(t, sessions, domain.Message{Role: "tool", ToolCallID: call.ID, Metadata: map[string]any{"execution_state": state}})
 	}
 	guard := newToolLoopGuard([]domain.ToolDefinition{{Name: "mutate"}})
-	if err := guard.restoreUncertain(context.Background(), sessions, testSession().ID); err != nil {
+	if err := (&Runner{Sessions: sessions}).restoreUncertain(context.Background(), guard, testSession().ID); err != nil {
 		t.Fatal(err)
 	}
 	if !guard.uncertainSignatures[toolCallSignature(call)] {

@@ -1,27 +1,43 @@
 package filestore
 
 import (
-	"bufio"
+	"AgenticService/src/domain"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"slices"
 	"sort"
+	"strings"
 )
 
 // entryIndexRecord 是 transcript 裡一筆 entry 的位置。
 //
-// 只留定位需要的三個欄位：序號用來二分搜尋，型別讓 LatestEntryOfType 不必碰磁碟，
+// 只留定位需要的欄位：序號用來二分搜尋，型別讓 LatestEntryOfType 不必碰磁碟，
 // 位移讓讀取可以直接 seek 過去。內容一律不進索引——工具輸出佔了 transcript 絕大
 // 部分體積，把它們留在記憶體等於用一個問題換另一個問題。
+//
+// kind 是 entryIndex.kinds 的位置；型別只有十幾種，不必每筆各留一個字串。
 type entryIndexRecord struct {
-	sequence  int64
-	entryType string
-	offset    int64
+	sequence int64
+	offset   int64
+	kind     uint16
+	// user 表示這一行可能是使用者訊息，讀取時仍以解碼結果為準。
+	user bool
 }
+
+// indexedEntry 是即將加入索引的一筆。
+type indexedEntry struct {
+	sequence, offset int64
+	entryType        string
+	user             bool
+}
+
+var userRoleField = []byte(`"role":"user"`)
 
 // entryIndex 是單一 session transcript 的位置索引。
 //
@@ -30,8 +46,28 @@ type entryIndexRecord struct {
 // 檔案身分、大小、修改時間不同時才重建。
 type entryIndex struct {
 	records []entryIndexRecord
+	kinds   []string
 	size    int64
 	info    os.FileInfo
+}
+
+func (index *entryIndex) kind(entryType string) (uint16, bool) {
+	position := slices.Index(index.kinds, entryType)
+	return uint16(max(position, 0)), position >= 0
+}
+
+// add 加入一筆；型別多到無法編號時回傳 false，索引不可使用。
+func (index *entryIndex) add(entry indexedEntry) bool {
+	kind, known := index.kind(entry.entryType)
+	if !known {
+		if len(index.kinds) > math.MaxUint16 {
+			return false
+		}
+		kind = uint16(len(index.kinds))
+		index.kinds = append(index.kinds, strings.Clone(entry.entryType))
+	}
+	index.records = append(index.records, entryIndexRecord{sequence: entry.sequence, offset: entry.offset, kind: kind, user: entry.user})
+	return true
 }
 
 // entryIndexFor 取得（必要時建立）指定 session 的索引。
@@ -61,24 +97,28 @@ func (r *SessionRepository) entryIndexFor(ctx context.Context, sessionID, path s
 	return built, nil
 }
 
-// noteAppendedEntry 在 append 之後就地延長索引，省下一次重建。
+// noteAppendedEntries 在 append 之後就地延長索引，省下一次重建。
 //
 // 呼叫端持有該 session 的寫入鎖，因此 size 一定是連續的；若對不上（外部改動過
 // 檔案）就丟掉索引，下次讀取自然會重建。
-func (r *SessionRepository) noteAppendedEntry(sessionID string, sequence int64, entryType string, before, after os.FileInfo, written, separator int) {
+func (r *SessionRepository) noteAppendedEntries(sessionID string, entries []indexedEntry, before, after os.FileInfo, written int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	index, ok := r.indexes.get(sessionID)
 	if !ok {
 		return
 	}
-	offset := before.Size()
-	previousMatches := sameTranscript(index.info, before) || (index.info == nil && offset == 0)
-	if !previousMatches || after == nil || !os.SameFile(before, after) || after.Size() != offset+int64(written+separator) {
+	previousMatches := sameTranscript(index.info, before) || (index.info == nil && before.Size() == 0)
+	if !previousMatches || after == nil || !os.SameFile(before, after) || after.Size() != before.Size()+int64(written) {
 		r.indexes.delete(sessionID)
 		return
 	}
-	index.records = append(index.records, entryIndexRecord{sequence: sequence, entryType: entryType, offset: offset + int64(separator)})
+	for _, entry := range entries {
+		if !index.add(entry) {
+			r.indexes.delete(sessionID)
+			return
+		}
+	}
 	index.size = after.Size()
 	index.info = after
 }
@@ -96,10 +136,24 @@ func (index *entryIndex) offsetAfter(afterSequence int64) (offset int64, remaini
 	return index.records[position].offset, len(index.records) - position
 }
 
+// headersAfter 依序回傳序號大於 afterSequence 的各筆序號與型別。
+func (index *entryIndex) headersAfter(afterSequence int64) []entryHeader {
+	_, remaining := index.offsetAfter(afterSequence)
+	headers := make([]entryHeader, remaining)
+	for position, record := range index.records[len(index.records)-remaining:] {
+		headers[position] = entryHeader{Sequence: record.sequence, Type: index.kinds[record.kind]}
+	}
+	return headers
+}
+
 // latestOffsetOfType 回傳指定型別中序號最大的那一筆的位移。
 func (index *entryIndex) latestOffsetOfType(entryType string) (int64, bool) {
+	kind, known := index.kind(entryType)
+	if !known {
+		return 0, false
+	}
 	for position := len(index.records) - 1; position >= 0; position-- {
-		if index.records[position].entryType == entryType {
+		if index.records[position].kind == kind {
 			return index.records[position].offset, true
 		}
 	}
@@ -116,9 +170,13 @@ func (index *entryIndex) offsetOfRecentType(entryType string, count int) (offset
 	if count <= 0 || len(index.records) == 0 {
 		return index.size, len(index.records) == 0
 	}
+	kind, known := index.kind(entryType)
+	if !known {
+		return 0, true
+	}
 	seen := 0
 	for position := len(index.records) - 1; position >= 0; position-- {
-		if index.records[position].entryType != entryType {
+		if index.records[position].kind != kind {
 			continue
 		}
 		seen++
@@ -127,7 +185,7 @@ func (index *entryIndex) offsetOfRecentType(entryType string, count int) (offset
 		}
 		// 從這一筆開始讀。它之前若還有同型別的紀錄，代表範圍不完整。
 		for earlier := position - 1; earlier >= 0; earlier-- {
-			if index.records[earlier].entryType == entryType {
+			if index.records[earlier].kind == kind {
 				return index.records[position].offset, false
 			}
 		}
@@ -184,8 +242,10 @@ func buildEntryIndex(ctx context.Context, path string) (*entryIndex, error) {
 		if err != nil {
 			return fmt.Errorf("decode session entry header: %w", err)
 		}
-		index.records = append(index.records, entryIndexRecord{sequence: header.Sequence, entryType: header.Type, offset: offset})
-		tail = line
+		if !index.add(indexedEntry{sequence: header.Sequence, entryType: header.Type, offset: offset, user: header.Type == domain.SessionEntryMessage && bytes.Contains(line, userRoleField)}) {
+			return fmt.Errorf("session transcript has too many entry types")
+		}
+		tail = append(tail[:0], line...) // line 只在這次呼叫期間有效
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("index session transcript: %w", err)
@@ -221,17 +281,20 @@ func buildEntryIndex(ctx context.Context, path string) (*entryIndex, error) {
 var errUnsortedTranscript = errors.New("session transcript sequences are not ascending")
 
 // readJSONLinesAt 從指定位移開始逐行讀取，並回報每行的起始位移。
+// line 只在 visit 期間有效，需要保留時必須自行複製。
 func readJSONLinesAt(ctx context.Context, file *os.File, start int64, visit func(offset int64, line []byte) error) error {
 	if _, err := file.Seek(start, io.SeekStart); err != nil {
 		return fmt.Errorf("seek session transcript: %w", err)
 	}
-	buffered := bufio.NewReaderSize(file, 64*1024)
+	buffered := borrowLineReader(file)
+	defer returnLineReader(buffered)
 	offset := start
+	var long []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, err := buffered.ReadBytes('\n')
+		line, err := readTranscriptLine(buffered, &long)
 		consumed := int64(len(line))
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {

@@ -100,6 +100,7 @@ func (s *Service) clearActive(runID string) {
 	if item, ok := s.active[runID]; ok {
 		item.cancel()
 		delete(s.active, runID)
+		s.scheduleIdleMemoryLocked()
 	}
 	s.clearRunPauseLocked(runID)
 	s.mu.Unlock()

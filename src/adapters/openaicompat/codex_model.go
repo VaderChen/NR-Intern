@@ -5,9 +5,7 @@ import (
 	"AgenticService/src/ports"
 	"AgenticService/src/providerauth"
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,34 +18,56 @@ func (m *Model) streamCodex(ctx context.Context, request domain.ModelRequest, si
 	if modelName == "" {
 		modelName = m.defaultModel
 	}
-	// 設定重建／切換帳號或服務重啟後，不能把舊憑證範圍的加密狀態送給新實例。
-	request.History = append([]domain.Message(nil), request.History...)
-	for i := range request.History {
-		state := request.History[i].Continuation
-		if state != nil && (m.continuationScope == "" || state.Scope != m.continuationScope || state.Model != modelName || state.Protocol != "responses") {
-			request.History[i].Continuation = nil
+	original, listed, thinking := request.History, request.Tools, request.ThinkingMode
+	encoded := m.codexItems.take(request.SessionID)
+	var cachePoints []string
+	calls := callEncoder{previous: encoded.calls}
+	unreadableImages := map[string]bool{}
+	build := func() (*requestBody, []codexInputItem, error) {
+		// 憑證範圍或模型改變後，不能把舊的加密狀態送給新實例。
+		request.History = original
+		request.History = append([]domain.Message(nil), m.omitImages(request, modelName, unreadableImages)...)
+		for i := range request.History {
+			if !m.replaysContinuation(request.History[i].Continuation, codexContinuationProtocol, modelName) {
+				request.History[i].Continuation = nil
+			}
 		}
+		request.Tools, request.ThinkingMode = listed, thinking
+		m.prepareCodexUpdates(&request, modelName)
+		calls.restart()
+		payload, err := buildCodexRequest(request, modelName, &calls)
+		if err != nil {
+			return nil, nil, err
+		}
+		if m.authMode != "oauth" {
+			// 自訂端點的模型 ID 區分大小寫，不套用 Codex 帳號的正規化。
+			payload.Model = modelName
+		}
+		if m.choosesCachePoints(modelName) {
+			payload.PromptCacheKey = ""
+		}
+		payload.ServiceTier = m.serviceTier(modelName)
+		if m.marksCachePoints(modelName) {
+			cachePoints = payload.markCachePoints()
+		}
+		var body *requestBody
+		if body, encoded, err = payload.encode(encoded); err != nil {
+			return nil, nil, fmt.Errorf("encode Codex Responses request: %w", err)
+		}
+		body.embedImages(ctx, request)
+		return body, payload.Input, nil
 	}
-	payload, err := buildCodexRequest(request, modelName)
+	body, input, err := build()
 	if err != nil {
 		return domain.ModelResponse{}, err
 	}
-	if m.authMode != "oauth" {
-		// 自訂端點的模型 ID 區分大小寫，不套用 Codex 帳號的正規化。
-		payload.Model = modelName
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return domain.ModelResponse{}, fmt.Errorf("encode Codex Responses request: %w", err)
-	}
-	inputShape := DescribeCodexInput(payload.Input)
 	// 理由同 Chat 路徑：失敗不一定以 4xx 的形式出現，所以不等失敗才記。
 	m.logger.Info("provider request shape",
 		"protocol", "codex-responses",
 		"model", modelName,
 		"session_id", request.SessionID,
-		"items", len(payload.Input),
-		"shape", inputShape)
+		"items", len(input),
+		"shape", recentShape(describeCodexInput(input, loggedShapeStart(len(input)))))
 
 	var lastErr error
 	for attempt := 1; attempt <= m.maxAttempts; attempt++ {
@@ -64,17 +84,62 @@ func (m *Model) streamCodex(ctx context.Context, request domain.ModelRequest, si
 				return nil
 			}
 		}
-		result, retryAfter, attemptErr := m.executeCodexAttempt(ctx, body, modelName, request.SessionID, inputShape, attemptSink)
+		result, retryAfter, attemptErr := m.executeCodexAttempt(ctx, body, modelName, request.SessionID, input, attemptSink)
 		if attemptErr == nil {
 			if result.Continuation != nil {
 				result.Continuation.Scope = m.continuationScope
 				result.Continuation.Model = modelName
+			}
+			if len(result.ToolCalls) > 0 {
+				encoded.calls = calls.current
+				m.codexItems.keep(request.SessionID, encoded)
 			}
 			return result, nil
 		}
 		lastErr = attemptErr
 		if ctx.Err() != nil {
 			return domain.ModelResponse{}, ctx.Err()
+		}
+		if m.unreadableImages(ctx, attemptErr, request, unreadableImages) {
+			if body, input, err = build(); err != nil {
+				return domain.ModelResponse{}, err
+			}
+			attempt--
+			continue
+		}
+		rejected := ""
+		if !emittedModelOutput {
+			if rejected = m.leaveFastMode(attemptErr, modelName, body, retryAfter, attempt == m.maxAttempts); rejected == "" {
+				rejected = m.rejectImages(attemptErr, modelName, request.History)
+			}
+		}
+		if rejected != "" {
+			if sink != nil {
+				if err := sink(domain.ModelEvent{Type: domain.ModelEventProgress, Delta: rejected}); err != nil {
+					return domain.ModelResponse{}, err
+				}
+			}
+			if body, input, err = build(); err != nil {
+				return domain.ModelResponse{}, err
+			}
+			attempt--
+			continue
+		}
+		if !emittedModelOutput && rejectsContinuation(attemptErr) && m.rejectContinuations(original, modelName, codexContinuationProtocol) {
+			m.logger.Warn("provider rejected reasoning state; resending without it", "protocol", "codex-responses", "model", modelName, "session_id", request.SessionID)
+			if body, input, err = build(); err != nil {
+				return domain.ModelResponse{}, err
+			}
+			// 上游已拒收此請求，移除狀態後重送不扣除連線重試額度。
+			attempt--
+			continue
+		}
+		if !emittedModelOutput && (m.rejectCodexUpdate(attemptErr, modelName, input) || m.rejectCachePoints(attemptErr, modelName, cachePoints)) {
+			if body, input, err = build(); err != nil {
+				return domain.ModelResponse{}, err
+			}
+			attempt--
+			continue
 		}
 		providerErr := &ProviderError{}
 		if !errors.As(attemptErr, &providerErr) || !providerErr.Retryable || emittedModelOutput || attempt == m.maxAttempts {
@@ -110,15 +175,15 @@ func (m *Model) streamCodex(ctx context.Context, request domain.ModelRequest, si
 	return domain.ModelResponse{}, lastErr
 }
 
-// inputShape 只在 4xx 時用到：上游回報的是索引（input[40].output），
-// 光看索引無從得知那一項是什麼。在組裝處算好一次帶下來，比在錯誤路徑上
-// 重新解析 body 便宜也可靠。
-func (m *Model) executeCodexAttempt(ctx context.Context, body []byte, modelName, sessionID, inputShape string, sink ports.ModelEventSink) (domain.ModelResponse, time.Duration, error) {
+// input 只在 4xx 時用來組出結構摘要：上游回報的是索引（input[40].output），
+// 光看索引無從得知那一項是什麼。
+func (m *Model) executeCodexAttempt(ctx context.Context, body *requestBody, modelName, sessionID string, input []codexInputItem, sink ports.ModelEventSink) (domain.ModelResponse, time.Duration, error) {
 	clientRequestID := domain.NewID("llmreq")
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, m.endpoint, bytes.NewReader(body))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, m.endpoint, nil)
 	if err != nil {
 		return domain.ModelResponse{}, 0, err
 	}
+	body.attach(httpRequest)
 	for name, value := range m.extraHeaders {
 		httpRequest.Header.Set(name, value)
 	}
@@ -142,7 +207,8 @@ func (m *Model) executeCodexAttempt(ctx context.Context, body []byte, modelName,
 			Cause:           err,
 		}
 	}
-	response, err := m.client.Do(httpRequest)
+	defer m.exchanged()
+	response, err := m.send(httpRequest)
 	if err != nil {
 		return domain.ModelResponse{}, 0, &ProviderError{
 			Operation:       "connection",
@@ -158,11 +224,11 @@ func (m *Model) executeCodexAttempt(ctx context.Context, body []byte, modelName,
 		providerErr, retryAfter := providerHTTPError(response, clientRequestID)
 		// 4xx 多半是請求本體的結構問題，而上游只回報索引（input[40].output）。
 		// 把結構摘要記下來，下次就不必靠推論還原第 N 項是什麼。
-		if response.StatusCode >= 400 && response.StatusCode < 500 && m.logger != nil && inputShape != "" {
+		if response.StatusCode >= 400 && response.StatusCode < 500 && m.logger != nil && len(input) > 0 {
 			m.logger.Warn("codex request rejected",
 				"status", response.StatusCode,
 				"client_request_id", clientRequestID,
-				"input_shape", inputShape)
+				"input_shape", DescribeCodexInput(input))
 		}
 		return domain.ModelResponse{}, retryAfter, providerErr
 	}

@@ -32,7 +32,7 @@ func createPDF(ctx context.Context, request documentCreateRequest, fontPath stri
 	document.SetSubject(request.Subject, true)
 	document.SetAuthor(request.Author, true)
 	document.SetCreator("NR-Intern", true)
-	fontFamily, err := configurePDFFont(document, fontPath)
+	fontFamily, err := configurePDFFont(document, fontPath, pdfRequestText(request))
 	if err != nil {
 		return authoredDocument{}, err
 	}
@@ -193,7 +193,7 @@ func editPDF(ctx context.Context, sourcePath string, request documentEditRequest
 	document := gofpdf.NewCustom(&gofpdf.InitType{OrientationStr: "P", UnitStr: "pt", Size: gofpdf.SizeType{Wd: pdfLetterWidth, Ht: pdfLetterHeight}})
 	document.SetAutoPageBreak(false, 0)
 	document.SetCreator("NR-Intern", true)
-	fontFamily, err := configurePDFFont(document, fontPath)
+	fontFamily, err := configurePDFFont(document, fontPath, annotationText(request.Annotations))
 	if err != nil {
 		return authoredDocument{}, err
 	}
@@ -295,12 +295,19 @@ func drawPDFAnnotation(document *gofpdf.Fpdf, fontFamily string, annotation pdfA
 	return nil
 }
 
-func configurePDFFont(document *gofpdf.Fpdf, fontPath string) (string, error) {
+// configurePDFFont 載入字型；text 是會寫進 PDF 的全部文字，只載入用得到的字形。
+func configurePDFFont(document *gofpdf.Fpdf, fontPath, text string) (string, error) {
 	if fontPath == "" {
 		document.SetFont("Helvetica", "", 11)
 		return "Helvetica", nil
 	}
-	document.AddUTF8Font("DocumentFont", "", fontPath)
+	if subset, err := subsetFont(fontPath, text); err == nil {
+		document.AddUTF8FontFromBytes("DocumentFont", "", subset)
+	} else {
+		// 函式庫會把檔名接在字型目錄之後；直接傳絕對路徑時，會變成目前目錄下的相對路徑。
+		document.SetFontLocation(filepath.Dir(fontPath))
+		document.AddUTF8Font("DocumentFont", "", filepath.Base(fontPath))
+	}
 	if document.Err() {
 		return "", fmt.Errorf("load PDF font: %w", document.Error())
 	}

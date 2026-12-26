@@ -46,5 +46,8 @@ func (g *unixProcessGroup) Terminate() error {
 	return err
 }
 
+func (g *unixProcessGroup) Interrupt() error { return syscall.Kill(-g.processID, syscall.SIGTERM) }
+func (g *unixProcessGroup) HasMembers() bool { return syscall.Kill(-g.processID, 0) == nil }
+
 func (g *unixProcessGroup) Close() error { return g.Terminate() }
 func (g *unixProcessGroup) Name() string { return "process_group" }

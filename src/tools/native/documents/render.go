@@ -43,6 +43,8 @@ type renderRequest struct {
 	EmitPDF    bool
 	SourcePath string
 	Format     documentFormat
+	// BeforeWrite 見 tools.Invocation。
+	BeforeWrite toolutil.BeforeWrite
 }
 
 type renderResult struct {
@@ -125,6 +127,8 @@ func (t *RenderTool) Execute(ctx context.Context, invocation tools.Invocation, _
 		DPI:       toolutil.Int(invocation.Call.Arguments, "dpi", defaultRenderDPI, 72, maxRenderDPI),
 		Overwrite: toolutil.Bool(invocation.Call.Arguments, "overwrite", false),
 		EmitPDF:   toolutil.Bool(invocation.Call.Arguments, "emit_pdf", false),
+
+		BeforeWrite: invocation.BeforeWrite,
 	}
 	result, err := renderDocument(ctx, request)
 	if err != nil {
@@ -278,7 +282,7 @@ func renderDocument(ctx context.Context, request renderRequest) (renderResult, e
 		if readErr != nil {
 			return renderResult{}, fmt.Errorf("read rendered page: %w", readErr)
 		}
-		if writeErr := toolutil.AtomicWriteFile(destinations[index], data, 0o640, request.Overwrite); writeErr != nil {
+		if writeErr := toolutil.AtomicWriteFile(destinations[index], data, 0o640, request.Overwrite, request.BeforeWrite); writeErr != nil {
 			return renderResult{}, fmt.Errorf("write rendered page: %w", writeErr)
 		}
 	}
@@ -289,7 +293,7 @@ func renderDocument(ctx context.Context, request renderRequest) (renderResult, e
 		if readErr != nil {
 			return renderResult{}, fmt.Errorf("read rendered PDF: %w", readErr)
 		}
-		if writeErr := toolutil.AtomicWriteFile(emittedPDFDestination, data, 0o640, request.Overwrite); writeErr != nil {
+		if writeErr := toolutil.AtomicWriteFile(emittedPDFDestination, data, 0o640, request.Overwrite, request.BeforeWrite); writeErr != nil {
 			return renderResult{}, fmt.Errorf("write rendered PDF: %w", writeErr)
 		}
 		emittedPDF = emittedPDFDestination

@@ -307,7 +307,9 @@ small { color: var(--muted); }
 .context-usage-trigger { display: inline-flex; min-height: 26px; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 999px; background: var(--chip); color: var(--muted); font-size: calc(10px * var(--font-scale)); }
 .context-usage-trigger strong { min-width: 29px; padding: 0 5px; border-radius: 999px; background: var(--navigation-hover); color: var(--text); text-align: center; font-size: calc(9px * var(--font-scale)); }
 .context-usage-trigger[aria-expanded="true"] { border-color: var(--accent); color: var(--text); }
-.context-usage-trigger.is-compacting { border-color: var(--accent); color: var(--text); animation: context-usage-glow 1.2s ease-in-out infinite; }
+.context-usage-trigger.is-compacting { position: relative; border-color: var(--accent); color: var(--text); box-shadow: 0 0 0 1px var(--focus-ring); }
+/* 光暈畫在另一層，只改變透明度，不必每一格重繪陰影。 */
+.context-usage-trigger.is-compacting::after { position: absolute; inset: -1px; border-radius: inherit; box-shadow: 0 0 0 2px var(--focus-ring), 0 0 15px var(--focus-ring); opacity: 0; content: ""; pointer-events: none; animation: context-usage-glow 1.2s ease-in-out infinite; }
 .context-usage-popover { position: absolute; z-index: 45; right: 0; bottom: calc(100% + 7px); width: min(290px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-overlay); box-shadow: 0 14px 38px var(--panel-shadow); backdrop-filter: blur(14px); }
 .context-usage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .context-usage-head div > strong, .context-usage-head div > small { display: block; }
@@ -332,33 +334,29 @@ small { color: var(--muted); }
 .plan-trigger { display: inline-flex; min-height: 26px; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 999px; background: var(--chip); color: var(--muted); font-size: calc(10px * var(--font-scale)); }
 .plan-trigger strong { padding: 0 5px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: calc(9px * var(--font-scale)); }
 .plan-trigger[data-status="active"] { border-color: var(--accent); }
-@property --plan-border-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0turn;
-}
-.plan-trigger.is-processing {
-  --plan-border-angle: 0turn;
-  padding: 2px 6px;
-  border: 2px solid transparent;
-  background:
-    linear-gradient(var(--chip), var(--chip)) padding-box,
-    conic-gradient(
-      from var(--plan-border-angle),
-      #2563eb 0deg,
-      #a855f7 72deg,
-      #f97316 144deg,
-      #22c55e 216deg,
-      #06b6d4 288deg,
-      #2563eb 360deg
-    ) border-box;
-  box-shadow: 0 0 0 1px rgb(37 99 235 / 20%), 0 0 9px rgb(6 182 212 / 25%);
-  animation: plan-trigger-border-cycle 2.4s linear infinite;
+.plan-trigger.is-processing { padding: 2px 6px; border: 2px solid var(--accent); background: var(--chip); }
+@media (prefers-reduced-motion: no-preference) {
+  /* 流光外框的漸層只畫一次，之後由合成器旋轉。以自訂屬性改變漸層角度時，每一格都要重新計算樣式並重繪，
+     執行期間的耗用是整個後端的數十倍。 */
+  .plan-trigger.is-processing { position: relative; isolation: isolate; overflow: hidden; padding: 4px 8px; border: 0; background: none; box-shadow: 0 0 0 1px rgb(37 99 235 / 20%), 0 0 9px rgb(6 182 212 / 25%); }
+  .plan-trigger.is-processing::before {
+    position: absolute;
+    z-index: -1;
+    top: 50%;
+    left: 50%;
+    /* 旋轉到任何角度都要蓋住四個角，邊長必須大於按鈕的對角線。 */
+    width: calc(100% + 48px);
+    aspect-ratio: 1;
+    background: conic-gradient(#2563eb 0deg, #a855f7 72deg, #f97316 144deg, #22c55e 216deg, #06b6d4 288deg, #2563eb 360deg);
+    content: "";
+    animation: plan-trigger-border-cycle 2.4s linear infinite;
+  }
+  .plan-trigger.is-processing::after { position: absolute; z-index: -1; inset: 2px; border-radius: inherit; background: var(--chip); content: ""; }
 }
 .plan-trigger[data-status="completed"] strong { color: var(--text); background: var(--navigation-hover); }
 @keyframes plan-trigger-border-cycle {
-  from { --plan-border-angle: 0turn; }
-  to { --plan-border-angle: 1turn; }
+  from { transform: translate(-50%, -50%) rotate(0turn); }
+  to { transform: translate(-50%, -50%) rotate(1turn); }
 }
 .display-mode-control { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: calc(11px * var(--font-scale)); }
 .display-mode-control select { width: auto; min-width: 76px; min-height: 30px; padding: 5px 28px 5px 8px; border-radius: 999px; background-color: var(--chip); font-size: calc(11px * var(--font-scale)); }
@@ -381,7 +379,9 @@ small { color: var(--muted); }
 .empty-icon { display: grid; width: 58px; height: 58px; place-items: center; margin: auto; border: 1px solid var(--empty-border); border-radius: 18px; color: var(--accent); background: var(--empty-background); font-size: calc(30px * var(--font-scale)); }
 /* 底部留白比上方多：最後一則訊息貼著輸入框時很難閱讀，捲到底也看不出「已經到底了」。 */
 /* 左側 padding 要讓得出導覽軌的寬度：視窗窄的時候原本的 24px 會讓刻度壓到文字上。 */
-.messages { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 28px max(24px, calc((100% - 820px) / 2)) 72px; padding-left: max(40px, calc((100% - 820px) / 2)); scroll-behavior: smooth; }
+/* 大小由 .workspace 的列決定，與內容無關。隔離之後，回覆逐字增加時只重排訊息區；
+   否則每次更新都會連同外層一起重新排版，並重繪整個訊息區。 */
+.messages { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 28px max(24px, calc((100% - 820px) / 2)) 72px; padding-left: max(40px, calc((100% - 820px) / 2)); contain: strict; }
 /* 段落導覽軌：一則提問一個刻度，長對話可以直接跳回某一次的問題。
    位置貼在對話區左緣，不佔訊息欄寬度。 */
 .message-milestones { position: absolute; z-index: 20; top: 50%; left: 12px; display: flex; max-height: min(60vh, 420px); flex-direction: column; gap: 5px; overflow: hidden auto; padding: 4px 3px; transform: translateY(-50%); scrollbar-width: none; }
@@ -427,12 +427,16 @@ small { color: var(--muted); }
 .message .content th, .reasoning-content th { background: var(--panel-2); }
 .message .content .katex-display, .reasoning-content .katex-display { max-width: 100%; margin: .8em 0; padding: .2em 0; overflow-x: auto; overflow-y: hidden; }
 .message.assistant { width: min(100%, 760px); margin-right: auto; margin-left: auto; }
-.message-reasoning { margin: 0 0 10px; overflow: hidden; border-left: 2px solid var(--accent); border-radius: 0 9px 9px 0; color: var(--muted); background: var(--panel); }
+.message-reasoning { margin: 0 0 10px; border-left: 2px solid var(--accent); border-radius: 0 9px 9px 0; color: var(--muted); background: var(--panel); }
 .reasoning-summary { display: flex; min-height: 34px; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 11px; cursor: pointer; list-style: none; color: var(--muted); font-size: calc(12px * var(--font-scale)); font-weight: 700; user-select: none; }
 .reasoning-summary-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reasoning-summary::-webkit-details-marker { display: none; }
 .reasoning-summary::after { width: 6px; height: 6px; flex: none; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; content: ""; transform: rotate(-45deg); transition: transform .14s ease; }
 details[open] > .reasoning-summary::after { transform: rotate(45deg); }
+/* 圓角由內部元素自行對齊，不用 overflow: hidden 裁切：裁切會讓內容每次增加都重繪整個區塊。 */
+.message-reasoning > .reasoning-summary { border-radius: 0 9px 9px 0; }
+.message-reasoning[open] > .reasoning-summary { border-radius: 0 9px 0 0; }
+.message-reasoning > .reasoning-footer-toggle { border-radius: 0 0 9px; }
 .reasoning-summary:hover, .reasoning-summary:focus-visible { color: var(--text); background: var(--navigation-hover); outline: none; }
 .reasoning-content { padding: 0 11px 9px; font-size: calc(12px * var(--font-scale)); }
 .reasoning-content > hr { margin: 13px 0; background: var(--line-strong); opacity: .8; }
@@ -478,9 +482,19 @@ details[open] > .reasoning-summary::after { transform: rotate(45deg); }
 .activity-dots i:nth-child(3) { animation-delay: .28s; }
 /* 訊息內的動畫改由上面那組取代，保留 class 供狀態判斷使用。 */
 .message.assistant.processing .agent-processing { display: none; }
-.composer { display: flex; flex: none; flex-direction: column; gap: 7px; width: min(820px, calc(100% - 48px)); margin: 0 auto 20px; padding: 10px; border: 1px solid var(--line-strong); border-radius: 16px; background: var(--panel-2); box-shadow: 0 12px 40px var(--composer-shadow); transition: border-color .14s ease, box-shadow .14s ease, background .14s ease; }
+.composer { position: relative; display: flex; flex: none; flex-direction: column; gap: 7px; width: min(820px, calc(100% - 48px)); margin: 0 auto 20px; padding: 10px; border: 1px solid var(--line-strong); border-radius: 16px; background: var(--panel-2); box-shadow: 0 12px 40px var(--composer-shadow); transition: border-color .14s ease, box-shadow .14s ease, background .14s ease; }
 .workspace.chat-drag-over .composer { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 3px var(--focus-ring), 0 12px 40px var(--composer-shadow); }
 .composer-input-row { display: flex; min-width: 0; gap: 10px; }
+.prompt-menu { position: absolute; z-index: 24; right: 0; bottom: calc(100% + 8px); left: 0; overflow-y: auto; max-height: min(320px, 45vh); padding: 6px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--panel); box-shadow: 0 10px 30px var(--dialog-shadow); overscroll-behavior: contain; }
+.prompt-menu-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 8px 10px; border-radius: 8px; font-size: calc(13px * var(--font-scale)); cursor: pointer; }
+.prompt-menu-option:hover, .prompt-menu-option[aria-selected="true"] { background: var(--navigation-hover); }
+.prompt-menu-option[aria-selected="true"] { outline: 1px solid var(--accent); outline-offset: -1px; }
+.prompt-menu-option strong, .prompt-menu-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prompt-menu-option small { color: var(--muted); font-size: calc(11px * var(--font-scale)); }
+.prompt-menu-description { grid-column: 1 / -1; }
+.mcp-prompt-fields { display: grid; gap: 12px; overflow-y: auto; max-height: 50vh; }
+.mcp-prompt-fields label { margin: 0; }
+.mcp-prompt-fields textarea { min-height: 40px; resize: vertical; }
 .composer textarea { min-height: 58px; max-height: 180px; flex: 1; resize: vertical; padding: 10px; border: 0; background: transparent; }
 .composer-action-stack { display: grid; flex: 0 0 40px; grid-template-rows: 38px 40px; grid-template-columns: 40px; align-self: flex-end; gap: 6px; }
 .screen-capture-control { position: relative; display: grid; width: 40px; height: 38px; grid-template-columns: 31px 9px; align-items: center; }
@@ -527,6 +541,7 @@ details[open] > .reasoning-summary::after { transform: rotate(45deg); }
 /* 產出檔案掛在回答底下，與附件同一套外觀，但多一行標題把「這是這輪做出來的東西」講明白。 */
 .message-outputs { align-items: center; margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--line); }
 .message-outputs-caption { width: 100%; color: var(--muted); font-size: calc(11px * var(--font-scale)); }
+.message-outputs-restore { min-height: 0; padding: 5px 9px; font-size: calc(11px * var(--font-scale)); }
 .message-attachment { max-width: 100%; cursor: pointer; }
 
 @keyframes agent-processing-wave {
@@ -535,8 +550,7 @@ details[open] > .reasoning-summary::after { transform: rotate(45deg); }
 }
 
 @keyframes context-usage-glow {
-  0%, 100% { box-shadow: 0 0 0 1px var(--focus-ring), 0 0 5px transparent; }
-  50% { box-shadow: 0 0 0 2px var(--focus-ring), 0 0 15px var(--focus-ring); }
+  50% { opacity: 1; }
 }
 
 @keyframes context-compaction-spin {
@@ -560,7 +574,7 @@ details[open] > .reasoning-summary::after { transform: rotate(45deg); }
   .activity-dots i:nth-child(2) { opacity: .75; }
   .activity-dots i:nth-child(3) { opacity: 1; }
   .session-run-indicator { animation: none; border-color: var(--accent); }
-  .context-usage-trigger.is-compacting, .context-compaction-spinner, .context-compaction-dots i { animation: none; }
+  .context-usage-trigger.is-compacting::after, .context-compaction-spinner, .context-compaction-dots i { animation: none; }
   .context-compaction-spinner { border-color: var(--accent); }
 }
 
@@ -695,13 +709,14 @@ summary { cursor: pointer; color: var(--muted); }
 .message-footer > .message-timestamp { margin-top: 0; }
 /* 複製鈕比一般 icon-button 小一圈，跟時間同一個色階：它是這一列的附屬品，
    不該比旁邊的時間更搶眼。 */
-.message-footer-copy { width: 19px; height: 19px; color: var(--muted); opacity: .68; }
+.message-footer-copy { width: 19px; height: 19px; color: var(--muted); opacity: .8; }
 .message-footer-copy:hover { color: var(--text); opacity: 1; }
 .message-footer-copy .message-action-icon { width: 12px; height: 12px; }
 /* 思考區塊自己不是一則回答，跟著它的答案下方已經有一列了；兩列疊在一起
    只會變成雜訊。用 CSS 而不是建立節點時判斷，是因為 reasoning-only 這個
    class 在串流過程中會被反覆切換。 */
 .message.reasoning-only > .message-footer { display: none; }
+.message[data-message-id=""] .message-footer-fork { display: none; }
 
 .plan-loop-badge { flex: none; padding: 1px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-size: calc(10px * var(--font-scale)); font-weight: 800; }
 .plan-loop-badge[data-state="paused"] { background: var(--panel-3); color: var(--muted); }
@@ -869,6 +884,7 @@ dialog label { display: grid; gap: 5px; margin: 13px 0; color: var(--muted); }
 .settings-fieldset legend { padding: 0 6px; color: var(--text); font-weight: 750; }
 .settings-fieldset .check-label { margin-bottom: 8px; }
 .settings-fieldset .hint { margin: 0; }
+.settings-fieldset .hint + .check-label { margin-top: 14px; }
 .sandbox-fieldset legend { padding: 0 6px; color: var(--text); font-weight: 750; }
 .project-extra-card { margin-top: 13px; overflow: hidden; border: 1px solid var(--line); border-radius: 11px; background: var(--panel-2); }
 .project-extra-card summary { display: flex; min-height: 42px; align-items: center; justify-content: space-between; gap: 12px; padding: 0 13px; color: var(--text); cursor: pointer; font-size: calc(12px * var(--font-scale)); font-weight: 750; list-style: none; }
@@ -1069,11 +1085,7 @@ button.ghost { background: transparent; }
 .full { width: 100%; }
 .hidden { display: none !important; }
 /* 確認訊息會分行列出可用次數與到期時間；沒有這條的話 \n 會被摺成空白。 */
-#confirmationMessage { white-space: pre-line; }
-
-@media (prefers-reduced-motion: reduce) {
-  .plan-trigger.is-processing { border-color: var(--accent); background: var(--chip); box-shadow: none; animation: none; }
-}
+#confirmationMessage { max-height: 50vh; overflow-y: auto; white-space: pre-line; overflow-wrap: anywhere; }
 
 @media (max-width: 820px) {
   .shell { grid-template-columns: 230px minmax(0, 1fr); }

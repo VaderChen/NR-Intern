@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/pmezard/go-difflib/difflib"
@@ -36,7 +37,7 @@ func (t *CompareTool) Definition() domain.ToolDefinition {
 		Label:        "比對檔案",
 		Version:      "1.0.0",
 		Category:     "files",
-		Description:  "比對 Project／Session Sandbox 內兩個檔案；文字檔回傳 unified diff，二進位檔回傳大小與 SHA-256。",
+		Description:  "比較 Project／Session Sandbox 內兩個檔案的差異；文字檔回傳 unified diff，二進位檔回傳大小與 SHA-256。",
 		Platforms:    []string{"darwin", "linux", "windows"},
 		Capabilities: []string{"text-diff", "binary-compare", "sha256", "workspace-sandbox"},
 		ReadOnly:     true,
@@ -105,7 +106,7 @@ func (t *CompareTool) Execute(ctx context.Context, invocation tools.Invocation, 
 	}
 	truncated := false
 	if len(diff) > t.MaxDiffBytes {
-		diff = diff[:t.MaxDiffBytes] + "\n[diff truncated]"
+		diff = strings.ToValidUTF8(diff[:t.MaxDiffBytes], "") + "\n[diff truncated]"
 		truncated = true
 	}
 	details["binary"] = false
@@ -130,7 +131,12 @@ func readBoundedFile(path string, limit int64) ([]byte, error) {
 func isBinary(value []byte) bool {
 	sample := value
 	if len(sample) > 8192 {
-		sample = sample[:8192]
+		end := 8192
+		// 中文字占多個位元組，不能從字的中間切開，否則一般文字檔會被當成二進位檔。
+		for end > 8192-utf8.UTFMax && !utf8.RuneStart(sample[end]) {
+			end--
+		}
+		sample = sample[:end]
 	}
 	return bytes.IndexByte(sample, 0) >= 0 || !utf8.Valid(sample)
 }

@@ -307,7 +307,12 @@ func EvaluatePlanLoopAfterRound(plan Plan, progressed bool, now time.Time) (Plan
 func PlanStepFingerprint(plan Plan) string {
 	parts := make([]string, 0, len(plan.Steps))
 	for _, step := range plan.Steps {
-		parts = append(parts, step.ID+":"+string(step.Status)+":"+step.Evidence)
+		part := step.ID + ":" + string(step.Status) + ":" + step.Evidence
+		// 相同檔案版本重讀或重驗不算再次推進。
+		if cp := step.Checkpoint; cp != nil && cp.SHA256 != "" {
+			part += ":" + cp.Path + ":" + cp.SHA256
+		}
+		parts = append(parts, part)
 	}
 	return strings.Join(parts, "\n")
 }

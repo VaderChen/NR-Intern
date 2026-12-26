@@ -24,7 +24,7 @@ func TestChatMessagesReplaceEmptyToolResult(t *testing.T) {
 			{Role: "tool", ToolCallID: "call_1", Content: ""},
 		},
 		UserPrompt: "繼續",
-	})
+	}, nil)
 	var tool *chatMessage
 	for index := range messages {
 		if messages[index].Role == "tool" {
@@ -57,7 +57,7 @@ func TestChatMessagesKeepToolResultContent(t *testing.T) {
 			{Role: "assistant", ToolCalls: []domain.ToolCall{{ID: "call_2", Name: "file_read"}}},
 			{Role: "tool", ToolCallID: "call_2", Content: "檔案內容"},
 		},
-	})
+	}, nil)
 	encoded, _ := json.Marshal(messages)
 	body := string(encoded)
 	if !strings.Contains(body, "檔案內容") {

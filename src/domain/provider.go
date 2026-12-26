@@ -40,6 +40,10 @@ type OpenAICompatibleProviderSetting struct {
 	DisableStreaming             bool    `json:"disable_streaming"`
 	StreamIncludeUsage           bool    `json:"stream_include_usage"`
 	OmitToolChoice               bool    `json:"omit_tool_choice"`
+	DeferToolLoading             bool    `json:"defer_tool_loading"`
+	FastMode                     bool    `json:"fast_mode"`
+	MessageThreads               bool    `json:"message_threads"`
+	WebSearch                    bool    `json:"web_search"`
 	MaxAttempts                  int     `json:"max_attempts"`
 	TimeoutSeconds               int     `json:"timeout_seconds"`
 	ConnectTimeoutSeconds        int     `json:"connect_timeout_seconds"`

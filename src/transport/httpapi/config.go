@@ -32,6 +32,8 @@ type Config struct {
 	MCPSettings                    func(context.Context) (domain.MCPSettings, error)
 	UpdateMCPSettings              func(context.Context, domain.UpdateMCPSettingsInput) (domain.MCPSettings, error)
 	TestMCP                        func(context.Context, string) (domain.MCPTestResult, error)
+	MCPPrompts                     func(context.Context) ([]domain.MCPPrompt, error)
+	GetMCPPrompt                   func(context.Context, string, domain.MCPPromptInput) (domain.MCPPromptText, error)
 	ReverseProxyStatus             func(context.Context) (domain.ReverseProxyStatus, error)
 	UpdateReverseProxy             func(context.Context, domain.UpdateReverseProxyInput) (domain.ReverseProxyStatus, error)
 	StartReverseProxy              func(context.Context, domain.StartReverseProxyInput) (domain.ReverseProxyStatus, error)

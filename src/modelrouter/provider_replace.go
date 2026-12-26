@@ -19,5 +19,6 @@ func (r *Router) ReplaceProvider(providerID string, value Provider) error {
 		return fmt.Errorf("%w: provider %q", domain.ErrNotFound, providerID)
 	}
 	r.providers[providerID] = candidate.providers[providerID]
+	r.limits.forget(providerID)
 	return nil
 }

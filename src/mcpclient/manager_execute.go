@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -74,6 +75,8 @@ func (m *Manager) Execute(ctx context.Context, owner domain.Session, call domain
 	}
 	progressResets := make(chan struct{}, 1)
 	progressCount := &atomic.Int64{}
+	sink, closeUpdates := gateToolUpdates(sink)
+	defer closeUpdates()
 	m.progressMu.Lock()
 	m.progress[call.ID] = progressListener{sink: sink, extend: func() {
 		progressCount.Add(1)
@@ -101,13 +104,13 @@ func (m *Manager) Execute(ctx context.Context, owner domain.Session, call domain
 		}
 		dispatched = true
 		result, err, outcome := callToolWithTimeout(ctx, inactivity, ceiling, progressResets, func(callCtx context.Context) (*mcp.CallToolResult, error) {
-			return session.CallTool(callCtx, params)
+			return invokeTool(callCtx, session, params)
 		})
 		if err == nil {
 			state.mu.Lock()
 			state.lastUsedAt = time.Now()
 			state.mu.Unlock()
-			return m.executionFromResult(call, config, result, owner.ID), nil
+			return m.executionFromResult(state, call, config, result, owner.ID), nil
 		}
 		// SDK 明確指出派送前已關閉，或本機 dial 失敗，才視為未派送。
 		// 不以一般錯誤文字中的 session 失效推定遠端沒有執行。
@@ -213,6 +216,29 @@ func (m *Manager) startWaitHeartbeat(
 		}
 	}()
 	return func() { close(done) }
+}
+
+// gateToolUpdates 讓進度通知與等待心跳依序送出，並在呼叫結束後停止轉送。
+// 兩者來自不同的 goroutine；少了這道閘門，工具已完成後仍可能多出一則進度更新。
+func gateToolUpdates(sink ports.ToolUpdateSink) (ports.ToolUpdateSink, func()) {
+	if sink == nil {
+		return nil, func() {}
+	}
+	var mu sync.Mutex
+	closed := false
+	gated := func(update domain.ToolExecution) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return nil
+		}
+		return sink(update)
+	}
+	return gated, func() {
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+	}
 }
 
 func (m *Manager) callToolParams(call domain.ToolCall, tool resolvedTool) (*mcp.CallToolParams, error) {
